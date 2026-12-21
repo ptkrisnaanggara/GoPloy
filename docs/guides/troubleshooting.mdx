@@ -76,6 +76,29 @@ If a host port is already in use on the node, the deploy log shows `host port co
 
 To see what is using a port: `sudo ss -ltnup | grep :<PORT>`.
 
+## The console answers 404 on the server's IP
+
+Until the console has a domain, Traefik on ports 80 and 443 has no route to it, and the console listens only on `127.0.0.1:3000` of the master.
+
+1. Open it through an SSH tunnel from your computer: `ssh -L 3000:127.0.0.1:3000 <user>@<master-ip>`, then browse to `http://localhost:3000`.
+2. Point an A record at the master (or use `<ip-with-dashes>.sslip.io`) and save it in **Settings → Domains & gateway → Console domain**. Traefik then serves the console there over HTTPS.
+
+## Domains keep Traefik's default certificate
+
+Traefik's log shows `invalidContact` or `contact email has invalid domain`: the Let's Encrypt contact in `/etc/goploy/traefik/traefik.yml` has no public domain (older installers wrote `admin@goploy.local`). Fix it on each node that serves HTTPS:
+
+```bash
+sed -i 's/admin@goploy.local/you@example.com/' /etc/goploy/traefik/traefik.yml
+: > /etc/goploy/traefik/acme.json && chmod 600 /etc/goploy/traefik/acme.json
+docker restart goploy-traefik
+```
+
+New installs take the admin email, or `--acme-email you@example.com`.
+
+## Worker nodes cannot reach the master on 50051
+
+By default the master binds gRPC to `127.0.0.1:50051`. Bind it to the private address the workers can reach, for example by re-running the installer with `GOPLOY_GRPC_BIND=<private-ip>:50051`, allow TCP 50051 from the workers, and give the workers that address in `--master`.
+
 ## The console cannot be reached after an update
 
 The console restarts during a master update and takes a minute or two. If it stays down, check `cd /opt/goploy && docker compose ps` and the server logs.

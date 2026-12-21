@@ -14,6 +14,9 @@
 #     --nightly         clones the repository, builds on the node and follows main
 #     A checkout run as ./install.sh, or --branch, also installs nightly.
 #
+#   Let's Encrypt contact email (defaults to the admin email when it has a public domain):
+#     --acme-email you@example.com
+#
 #   Worker Node:
 #     curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash -s -- --agent --token <TOKEN> --ca-fingerprint <SHA256> --master <MASTER_IP:50051>
 #
@@ -113,11 +116,35 @@ traefik_service_block() {
       - /etc/goploy/traefik/dynamic:/etc/traefik/dynamic
       - /etc/goploy/traefik/acme.json:/acme.json
     environment:
-      - GOPLOY_ACME_EMAIL=${GOPLOY_ACME_EMAIL:-admin@goploy.local}
-      - TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL=${GOPLOY_ACME_EMAIL:-admin@goploy.local}
+      - GOPLOY_ACME_EMAIL=${GOPLOY_ACME_EMAIL:-}
     networks:
       - goploy-network
 EOF
+}
+
+# Let's Encrypt rejects a contact address whose domain has no public suffix (admin@goploy.local,
+# user@localhost), and then issues no certificate at all. Accept only addresses that can reach someone.
+acme_email_ok() {
+  local email="$1" domain tld
+  [[ "$email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[A-Za-z]{2,}$ ]] || return 1
+  domain="${email##*@}"
+  tld="${domain##*.}"
+  tld="${tld,,}"
+  case "$tld" in
+    local|localhost|internal|lan|home|corp|test|example|invalid) return 1 ;;
+  esac
+  return 0
+}
+
+# Writes the contact email into the ACME resolver of traefik.yml, or leaves it out when empty:
+# Let's Encrypt registers an account without a contact address.
+set_traefik_acme_email() {
+  local email="$1" file=/etc/goploy/traefik/traefik.yml
+  [[ -f "$file" ]] || return 0
+  sed -i '/^      email:/d' "$file"
+  if [[ -n "$email" ]]; then
+    sed -i "s|^    acme:\$|    acme:\n      email: \"${email}\"|" "$file"
+  fi
 }
 
 # Turns a --no-traefik worker compose file into one with Traefik, keeping the agent service as is.
@@ -441,6 +468,7 @@ CA_FINGERPRINT="${GOPLOY_CA_FINGERPRINT:-}"
 MASTER_URL="${GOPLOY_MASTER_URL:-${GOPLOY_SERVER_URL:-${GOPLOY_MASTER:-}}}"
 ADMIN_EMAIL="${GOPLOY_EMAIL:-}"
 ADMIN_PASSWORD="${GOPLOY_PASSWORD:-}"
+ACME_EMAIL="${GOPLOY_ACME_EMAIL:-}"
 GOPLOY_CONSOLE_BIND="${GOPLOY_CONSOLE_BIND:-127.0.0.1:3000}"
 GOPLOY_HTTP_BIND="${GOPLOY_HTTP_BIND:-127.0.0.1:8080}"
 GOPLOY_GRPC_BIND="${GOPLOY_GRPC_BIND:-127.0.0.1:50051}"
@@ -503,6 +531,10 @@ while [[ $# -gt 0 ]]; do
       EXPOSE_GRPC=1
       GOPLOY_GRPC_BIND="0.0.0.0:50051"
       shift
+      ;;
+    --acme-email)
+      ACME_EMAIL="$2"
+      shift 2
       ;;
     --skip-port-check)
       SKIP_PORT_CHECK=1
@@ -604,11 +636,14 @@ HTTP_PORT="$(extract_bind_port "$HTTP_BIND" 8080)"
 GRPC_PORT="$(extract_bind_port "$GRPC_BIND" 50051)"
 
 echo -e "${BLUE}${BOLD}"
-echo "  _____     _       "
-echo " |_   _|_ _| | _____ "
-echo "   | |/ _\` | |/ / _ \\"
-echo "   | | (_| |   < (_) |"
-echo "   |_|\\__,_|_|\\_\\___/ "
+cat << 'LOGO'
+  ____       ____  _
+ / ___| ___ |  _ \| | ___  _   _
+| |  _ / _ \| |_) | |/ _ \| | | |
+| |_| | (_) |  __/| | (_) | |_| |
+ \____|\___/|_|   |_|\___/ \__, |
+                           |___/
+LOGO
 echo -e "${NC}"
 if [[ "$CHANNEL" == "stable" ]]; then
   echo -e "${BOLD}GoPloy PaaS Installer (stable release images)${NC}"
@@ -848,6 +883,12 @@ else
   fi
 fi
 
+# A re-run keeps a working Let's Encrypt contact that is already in traefik.yml.
+if [[ -z "$ACME_EMAIL" && -f /etc/goploy/traefik/traefik.yml ]]; then
+  ACME_EMAIL="$(sed -n 's/^      email: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' /etc/goploy/traefik/traefik.yml | head -n1)"
+  acme_email_ok "$ACME_EMAIL" || ACME_EMAIL=""
+fi
+
 # Write Traefik baseline config
 cat << 'EOF' > /etc/goploy/traefik/traefik.yml
 global:
@@ -882,7 +923,6 @@ entryPoints:
 certificatesResolvers:
   letsencrypt:
     acme:
-      email: "admin@goploy.local"
       storage: "/acme.json"
       httpChallenge:
         entryPoint: web
@@ -890,6 +930,12 @@ EOF
 
 touch /etc/goploy/traefik/acme.json
 chmod 600 /etc/goploy/traefik/acme.json
+
+if [[ -n "$ACME_EMAIL" ]] && ! acme_email_ok "$ACME_EMAIL"; then
+  echo -e "${RED}[ERROR] --acme-email ${ACME_EMAIL} has no public domain; Let's Encrypt would refuse it and issue no certificate.${NC}" >&2
+  exit 1
+fi
+set_traefik_acme_email "$ACME_EMAIL"
 
 # Create docker network if not exists
 docker network inspect goploy-network >/dev/null 2>&1 || docker network create --driver bridge goploy-network
@@ -941,6 +987,7 @@ GOPLOY_CA_FINGERPRINT=${CA_FINGERPRINT}
 GOPLOY_NODE_NAME=${NODE_NAME}
 GOPLOY_PUBLIC_IP=${NODE_IP}
 GOPLOY_PRIVATE_IP=${NODE_PRIVATE_IP}
+GOPLOY_ACME_EMAIL=${ACME_EMAIL}
 EOF
   chmod 600 "${GOPLOY_DIR}/.env"
 
@@ -1006,12 +1053,27 @@ if [[ -z "$ADMIN_PASSWORD" ]]; then
   prompt_secret "Enter Admin Password (Press Enter to use secure random password)" "$DEFAULT_ADMIN_PASS" ADMIN_PASSWORD
 fi
 
+if [[ -z "$ACME_EMAIL" ]]; then
+  if acme_email_ok "$ADMIN_EMAIL"; then
+    ACME_EMAIL="$ADMIN_EMAIL"
+  else
+    echo -e "${YELLOW}[WARN] Admin email ${ADMIN_EMAIL} has no public domain, so it is not sent to Let's Encrypt. Certificates are still issued, without expiry contact. Pass --acme-email to set one.${NC}"
+  fi
+fi
+set_traefik_acme_email "$ACME_EMAIL"
+
 if [[ -z "${GOPLOY_PUBLIC_IP:-}" ]]; then
   prompt_input "Enter Server Public IP" "$SERVER_IP" SERVER_IP
 fi
 
 if [[ -z "${GOPLOY_PRIVATE_IP:-}" ]]; then
   prompt_input "Enter Server Private IP" "$SERVER_PRIVATE_IP" SERVER_PRIVATE_IP
+fi
+
+# A re-run keeps the console domain the server already set; read it before the file is rewritten.
+EXISTING_CONSOLE_DOMAIN=""
+if [[ -f /etc/goploy/traefik/goploy.yml ]]; then
+  EXISTING_CONSOLE_DOMAIN="$(grep -o -m1 'Host(`[^`]*`)' /etc/goploy/traefik/goploy.yml | sed 's/^Host(`//; s/`)$//' || true)"
 fi
 
 # Write dynamic GoPloy Console routing config for Traefik
@@ -1112,7 +1174,7 @@ $(goploy_image_lines console Dockerfile "${GOPLOY_SRC_DIR:-}/console")
       - /etc/goploy/traefik/dynamic:/etc/traefik/dynamic
       - /etc/goploy/traefik/acme.json:/acme.json
     environment:
-      - GOPLOY_ACME_EMAIL=${ADMIN_EMAIL}
+      - GOPLOY_ACME_EMAIL=${ACME_EMAIL}
     networks:
       - goploy-network
 
@@ -1161,7 +1223,11 @@ else
   echo -e "${GREEN}${BOLD}✓ GoPloy Master Installed Successfully from Source (nightly)!${NC}"
 fi
 echo -e "=================================================="
-echo -e "Console Dashboard : ${BOLD}http://${SERVER_IP}${NC} (local bind: http://${CONSOLE_BIND})"
+if [[ -n "$EXISTING_CONSOLE_DOMAIN" ]]; then
+  echo -e "Console Dashboard : ${BOLD}https://${EXISTING_CONSOLE_DOMAIN}${NC} (local bind: http://${CONSOLE_BIND})"
+else
+  echo -e "Console Dashboard : ${BOLD}http://${CONSOLE_BIND}${NC} (bound to this server only)"
+fi
 echo -e "Admin Email       : ${BOLD}${ADMIN_EMAIL}${NC}"
 echo -e "Admin Password    : ${YELLOW}${BOLD}${ADMIN_PASSWORD}${NC}  ${RED}(Save this password!)${NC}"
 echo -e "Working Dir       : ${BOLD}${GOPLOY_DIR}${NC}"
@@ -1172,9 +1238,24 @@ echo -e "Service Control (Docker Compose):"
 echo -e "  Status : ${BOLD}cd ${GOPLOY_DIR} && docker compose ps${NC}"
 echo -e "  Logs   : ${BOLD}cd ${GOPLOY_DIR} && docker compose logs -f${NC}"
 echo -e "--------------------------------------------------"
+if [[ -z "$EXISTING_CONSOLE_DOMAIN" ]]; then
+  echo -e "${YELLOW}Open the console:${NC} until it has a domain, ports 80 and 443 answer 404 once the server is up."
+  echo -e "  1. From your computer: ${BOLD}ssh -L 3000:${CONSOLE_BIND} <user>@${SERVER_IP}${NC}, then open ${BOLD}http://localhost:3000${NC}"
+  echo -e "  2. Point an A record at ${SERVER_IP}, or use ${BOLD}${SERVER_IP//./-}.sslip.io${NC}, and save it in Settings > Domains & gateway > Console domain."
+  echo -e "     Traefik then serves the console there over HTTPS."
+fi
+if [[ -n "$ACME_EMAIL" ]]; then
+  echo -e "Let's Encrypt contact : ${BOLD}${ACME_EMAIL}${NC}"
+fi
 if [[ "${GRPC_BIND}" == 127.0.0.1:* ]]; then
   echo -e "${YELLOW}Note (Multi-Node Workers):${NC} Console (${CONSOLE_BIND}), HTTP API (${HTTP_BIND}), and gRPC (${GRPC_BIND}) are bound to localhost by default."
-  echo -e "To enroll remote worker nodes, re-run with ${BOLD}--expose-grpc${NC} or set ${BOLD}GOPLOY_GRPC_BIND=<private-ip>:50051${NC} and allow port ${GRPC_PORT} in your firewall."
+  echo -e "To enroll remote worker nodes, re-run with ${BOLD}GOPLOY_GRPC_BIND=${SERVER_PRIVATE_IP:-<private-ip>}:50051${NC} (or ${BOLD}--expose-grpc${NC} for all interfaces) and allow TCP ${GRPC_PORT} from the workers in your firewall."
+else
+  GRPC_JOIN_HOST="${GRPC_BIND%:*}"
+  if [[ "$GRPC_JOIN_HOST" == "0.0.0.0" ]]; then
+    GRPC_JOIN_HOST="${SERVER_PRIVATE_IP:-$SERVER_IP}"
+  fi
+  echo -e "Workers join over gRPC at ${BOLD}${GRPC_JOIN_HOST}:${GRPC_PORT}${NC}: use that address for --master in the Add node command."
 fi
 echo -e "To add a Worker Node, open the console (Nodes > Add node) and run the generated install command on the worker."
 echo -e "Agent traffic is mutual TLS; the install command pins this master's CA fingerprint, so serve the console over HTTPS before using it from a public network."

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **HTTPS certificates were never issued.** The installer wrote `admin@goploy.local` as the
+  Let's Encrypt contact, which Let's Encrypt refuses (`invalidContact`), so every domain kept
+  Traefik's default certificate. The contact is now the admin email when it has a public domain,
+  or the new `--acme-email` flag (`GOPLOY_ACME_EMAIL`); without one the account is registered
+  with no contact. Existing installs: set `email:` in `/etc/goploy/traefik/traefik.yml`, empty
+  `acme.json` and restart `goploy-traefik`, or re-run the installer.
+- The installer's closing summary pointed at `http://<server-ip>`, which answers 404 until the
+  console has a domain. It now shows the SSH tunnel to open the console and where to set its
+  domain, and the gRPC address workers join with.
+
+### Changed
+- The installer shows the GoPloy logo.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
