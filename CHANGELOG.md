@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 ### Added
 - **A service can run on several nodes.** *Service Settings → General → Nodes* (or
   `PUT /api/v1/services/{id}/placements`) adds nodes next to the primary one. A deploy goes to every

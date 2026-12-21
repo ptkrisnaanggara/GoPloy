@@ -27,6 +27,7 @@
 </p>
 
 <p align="center">
+  <a href="https://ptkrisnaanggara.github.io/GoPloy/">Website</a> ·
   <a href="https://github.com/ptkrisnaanggara/goploy/tree/main/docs">Documentation</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -74,6 +75,7 @@ deployment.
 | **Deploy** | Git repositories (GitHub App or token), Dockerfiles, Compose stacks and pre-built images, including private registries |
 | **Releases** | Health-checked switchover, automatic rollback, deploy on push or tag |
 | **Routing** | Traefik per node, automatic HTTPS with Let's Encrypt, several domains per service |
+| **Scale out** | One service on several nodes, with traffic balanced across them over a WireGuard mesh |
 | **Operate** | Live build and runtime logs, node and service metrics, OOM-kill detection, web terminal, cron jobs and workers |
 | **Data** | Managed databases, encrypted environment variables, S3 snapshots of the master state |
 | **Teams** | Roles, invite links, passkeys, 2FA, audit log, deployment alerts to Discord, Slack and Telegram |
@@ -93,7 +95,7 @@ flowchart LR
     A2 --> D2["Docker + Traefik"]
 ```
 
-The [architecture guide](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/architecture.mdx) covers the
+The [architecture guide](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/architecture.mdx) covers
 the master, routing and agent security in detail.
 
 ## Repository

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GoPloy · Ship to every server you own</title>
+  <meta name="description" content="A self-hosted deploy platform. Push to GitHub and GoPloy builds your Dockerfile, health-checks the release and routes your domain over HTTPS, across your own VPSes." />
+  <meta property="og:title" content="GoPloy · Ship to every server you own" />
+  <meta property="og:description" content="Self-hosted deploys across your own servers, with load balancing between nodes over a WireGuard mesh." />
+  <meta property="og:type" content="website" />
+  <meta name="theme-color" content="#0b0c14" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <style>
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("fonts/geist-mono-latin-wght-normal.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    :root {
+      --ink: #0b0c14;
+      --ink-2: #12131d;
+      --ink-3: #1b1d2a;
+      --line: #262839;
+      --text: #ecedf3;
+      --muted: #9a9cb0;
+      --accent: #ff552e;
+      --ok: #10b981;
+      --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--ink);
+      color: var(--text);
+      font: 16px/1.6 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+    header.nav { border-bottom: 1px solid var(--line); }
+    header.nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; letter-spacing: -0.01em; font-size: 18px; }
+    .brand svg { width: 28px; height: 28px; }
+    nav.links { display: flex; gap: 22px; font-size: 14px; }
+    nav.links a { color: var(--muted); text-decoration: none; }
+    nav.links a:hover { color: var(--text); }
+
+    .hero { padding-top: 88px; padding-bottom: 64px; }
+    .eyebrow { font: 500 13px/1 var(--mono); color: var(--ok); letter-spacing: 0.02em; }
+    h1 { font-size: clamp(36px, 6vw, 60px); line-height: 1.05; letter-spacing: -0.03em; margin: 18px 0 20px; max-width: 14ch; }
+    h1 em { font-style: normal; color: var(--accent); }
+    .lede { color: var(--muted); font-size: 19px; max-width: 58ch; margin: 0 0 32px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 40px; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 15px; text-decoration: none; border: 1px solid var(--line); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--ink); }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .btn:not(.primary):hover { background: var(--ink-3); }
+
+    .term { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; max-width: 860px; }
+    .term-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--line); font: 12px var(--mono); color: var(--muted); }
+    .term pre { margin: 0; padding: 18px 16px; overflow-x: auto; font: 14px/1.6 var(--mono); }
+    .term .p { color: var(--ok); user-select: none; }
+    .copy { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; font: 12px var(--mono); padding: 4px 10px; cursor: pointer; }
+    .copy:hover { color: var(--text); }
+
+    section { padding: 64px 0; border-top: 1px solid var(--line); }
+    h2 { font-size: 30px; letter-spacing: -0.02em; margin: 0 0 12px; }
+    .sub { color: var(--muted); margin: 0 0 36px; max-width: 62ch; }
+
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .card { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; padding: 22px; }
+    .card h3 { margin: 0 0 8px; font-size: 17px; }
+    .card p { margin: 0; color: var(--muted); font-size: 15px; }
+    .card .tag { display: inline-block; font: 600 11px/1 var(--mono); color: var(--accent); margin-bottom: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+
+    .flow { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; padding: 22px; overflow-x: auto; }
+    .flow pre { margin: 0; font: 13.5px/1.7 var(--mono); color: var(--muted); }
+    .flow b { color: var(--text); font-weight: 600; }
+    .flow i { color: var(--ok); font-style: normal; }
+    .flow u { color: var(--accent); text-decoration: none; }
+    .points { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 32px; margin: 28px 0 0; padding: 0; list-style: none; }
+    .points li { padding-left: 22px; position: relative; color: var(--muted); }
+    .points li::before { content: ""; position: absolute; left: 0; top: 0.6em; width: 8px; height: 8px; border-radius: 2px; background: var(--ok); }
+    .points strong { color: var(--text); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 15px; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; font-size: 13px; }
+    td:first-child { white-space: nowrap; font-weight: 600; }
+    td { color: var(--muted); }
+    td.yes { color: var(--ok); }
+
+    footer { border-top: 1px solid var(--line); padding: 36px 0 56px; color: var(--muted); font-size: 14px; }
+    footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; justify-content: space-between; }
+    footer p { margin: 0; max-width: 62ch; }
+    footer a { color: var(--text); }
+
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr 1fr; }
+      .points { grid-template-columns: 1fr; }
+      nav.links a.hide-sm { display: none; }
+    }
+    @media (max-width: 560px) {
+      .grid { grid-template-columns: 1fr; }
+      .hero { padding-top: 56px; padding-bottom: 40px; }
+      td:first-child { white-space: normal; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap">
+      <a class="brand" href="#">
+        <svg viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="22" fill="#ff552e"/><polyline points="28,28 52,50 28,72" fill="none" stroke="#0b0c14" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><line x1="58" y1="72" x2="68" y2="72" stroke="#0b0c14" stroke-width="11" stroke-linecap="round"/><circle cx="74" cy="28" r="9" fill="#10b981"/></svg>
+        GoPloy
+      </a>
+      <nav class="links">
+        <a class="hide-sm" href="#features">Features</a>
+        <a class="hide-sm" href="#multi-node">Multi-node</a>
+        <a href="https://github.com/ptkrisnaanggara/GoPloy/tree/main/docs">Docs</a>
+        <a href="https://github.com/ptkrisnaanggara/GoPloy">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap hero">
+      <div class="eyebrow">● self-hosted · Apache 2.0</div>
+      <h1>Ship to <em>every server</em> you own.</h1>
+      <p class="lede">Push to GitHub and GoPloy builds your Dockerfile, health-checks the release and routes your domain over HTTPS on your own VPSes. One service can run on several of them, with traffic balanced between nodes over an encrypted WireGuard mesh.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/docs/quickstart.mdx">Get started</a>
+        <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy/releases/latest">Latest release</a>
+        <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy">View on GitHub</a>
+      </div>
+      <div class="term">
+        <div class="term-head"><span>Install the master on a Linux server (x86_64 or arm64)</span><button class="copy" data-copy="install">copy</button></div>
+        <pre id="install"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash</pre>
+      </div>
+    </div>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>Everything from push to HTTPS</h2>
+        <p class="sub">Docker and Traefik, not Kubernetes. A small Go agent on each server dials out to the master, so your nodes open no management ports.</p>
+        <div class="grid">
+          <div class="card"><span class="tag">Deploy</span><h3>Git, Dockerfile, image or Compose</h3><p>Deploy on push or tag from GitHub, build on the node, or pull pre-built images from private registries.</p></div>
+          <div class="card"><span class="tag">Release</span><h3>Health-checked switchover</h3><p>The new release takes traffic only once it is healthy. A failed release rolls back on its own.</p></div>
+          <div class="card"><span class="tag">Route</span><h3>Automatic HTTPS</h3><p>Traefik on every node, Let's Encrypt certificates, several domains and path routes per service.</p></div>
+          <div class="card"><span class="tag">Scale out</span><h3>One service, many nodes</h3><p>Pick the nodes a service runs on. Every node gets the same release, and traffic is balanced across all of them.</p></div>
+          <div class="card"><span class="tag">Secure</span><h3>No SSH, no open ports</h3><p>Agents connect out over gRPC with mutual TLS and can sit behind NAT or a strict firewall.</p></div>
+          <div class="card"><span class="tag">Operate</span><h3>Logs, metrics, terminal</h3><p>Live build and runtime logs, node and service metrics, OOM-kill alerts, cron jobs, roles, 2FA and an audit log.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="multi-node">
+      <div class="wrap">
+        <h2>Load balancing across nodes</h2>
+        <p class="sub">The nodes of a service are joined by a WireGuard mesh. Traefik on each node sends part of the traffic to its own replicas and part to the other nodes, so a request that reaches any node can be answered by any node.</p>
+        <div class="flow"><pre><b>client</b> ──► <b>node-sg</b> Traefik :443 ──┬──► web replicas on node-sg
+                                   └──► <u>10.88.0.2:8088</u> ══ <i>WireGuard</i> ══► <b>node-fra</b> Traefik (mesh)
+                                                                     └──► web replicas on node-fra</pre></div>
+        <ul class="points">
+          <li><strong>Keys stay on the host.</strong> Each agent makes its own WireGuard key; only the public key goes to the master.</li>
+          <li><strong>No loops.</strong> Forwarded requests are answered by the receiving node's replicas only.</li>
+          <li><strong>Only live nodes get traffic.</strong> Offline nodes and nodes without a release are dropped within seconds.</li>
+          <li><strong>Health checks everywhere.</strong> Traefik stops sending traffic to a failing replica on any node.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="fit">
+      <div class="wrap">
+        <h2>Honest scope</h2>
+        <p class="sub">GoPloy is early (pre-1.0) and built for teams that want their own servers without running Kubernetes. Read the <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/docs/limitations.mdx">limitations</a> before you commit.</p>
+        <table>
+          <thead><tr><th>Workload</th><th>Fit</th></tr></thead>
+          <tbody>
+            <tr><td>Web apps and APIs on a few to a few dozen VPSes</td><td class="yes">A good fit, on one node or spread over several</td></tr>
+            <tr><td>Databases, Compose stacks, services with volumes</td><td>Supported on one node; their data lives on one disk</td></tr>
+            <tr><td>Thousands of servers, multi-region active-active masters</td><td>Not a fit; use Kubernetes or Nomad</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>GoPloy is developed from <a href="https://github.com/gettako/tako">Tako</a>. It started from Tako 0.5.0 and is a separate project, not affiliated with or endorsed by Tako. Licensed under <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/LICENSE">Apache 2.0</a>; see <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/NOTICE">NOTICE</a>.</p>
+      <p><a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/SECURITY.md">Security</a></p>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll("[data-copy]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var text = document.getElementById(btn.dataset.copy).innerText.replace(/^\$\s*/, "");
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = "copied";
+          setTimeout(function () { btn.textContent = "copy"; }, 1500);
+        });
+      });
+    });
+  </script>
+</body>
+</html>
