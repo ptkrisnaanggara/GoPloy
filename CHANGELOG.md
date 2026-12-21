@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Added
 - **Deploy from GitLab CI/CD.** *New Service → Application → GitLab CI/CD* creates a service that
   its pipeline deploys: GitLab builds and pushes the image, then calls the service's deploy hook
