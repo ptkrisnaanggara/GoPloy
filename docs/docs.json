@@ -69,6 +69,7 @@
               "guides/nodes",
               "guides/multi-node",
               "guides/gateway",
+              "guides/gitlab-ci",
               "guides/monitoring",
               "guides/backups",
               "guides/security",

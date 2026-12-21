@@ -3230,6 +3230,128 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+  /api/v1/services/{id}/deploy-hook:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Get a service's deploy hook
+      description: Whether the service has a deploy hook token, the URL a pipeline calls and when it was last used. The token itself is never returned here.
+      operationId: getDeployHook
+      tags:
+      - Services
+      responses:
+        '200':
+          description: The deploy hook
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployHook'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    post:
+      summary: Issue or rotate a deploy hook token
+      description: Issues a new token and invalidates the previous one. The token is in this response only; store it as a masked CI/CD variable. Admin only.
+      operationId: rotateDeployHook
+      tags:
+      - Services
+      responses:
+        '201':
+          description: The deploy hook with its new token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployHook'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    delete:
+      summary: Disable a deploy hook
+      description: Removes the token; pipelines that still send it are refused. Admin only.
+      operationId: disableDeployHook
+      tags:
+      - Services
+      responses:
+        '200':
+          description: The deploy hook, now disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployHook'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/hooks/deploy/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      summary: Deploy a service from a CI pipeline
+      description: Called by GitLab CI, GitHub Actions or any job that can run curl. Send the service's deploy hook token as `Authorization Bearer` or `X-Goploy-Token`; no session is needed. For an image service, `image` sets a new tag or digest of the same repository. For a git service, `commitHash` and `branch` pin what is built. An unknown service and a wrong token both answer 401.
+      operationId: triggerDeployHook
+      tags:
+      - Services
+      security: []
+      parameters:
+      - name: X-Goploy-Token
+        in: header
+        required: false
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                image:
+                  type: string
+                  example: registry.gitlab.com/acme/partner-dashboard:1a2b3c4d
+                commitHash:
+                  type: string
+                branch:
+                  type: string
+                message:
+                  type: string
+                  description: Shown as the deployment's description; only the first line is kept.
+                source:
+                  type: string
+                  example: gitlab-ci
+      responses:
+        '202':
+          description: Deployment queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deploymentId:
+                    type: string
+                  status:
+                    type: string
+                  serviceId:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '422':
+          description: The request names an image from another repository, an image for a git service, or a malformed commit or branch.
   /api/v1/settings:
     get:
       summary: List all settings
@@ -3888,6 +4010,27 @@ components:
           schema:
             $ref: '#/components/schemas/SuccessResponse'
   schemas:
+    DeployHook:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        url:
+          type: string
+          description: The full URL a pipeline posts to.
+        path:
+          type: string
+        token:
+          type: string
+          description: Only right after a rotation.
+        tokenPrefix:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        lastUsedAt:
+          type: string
+          format: date-time
     GatewayStatus:
       type: object
       properties:

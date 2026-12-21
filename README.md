@@ -77,6 +77,7 @@ deployment.
 | **Routing** | Traefik per node, automatic HTTPS with Let's Encrypt, several domains per service |
 | **Scale out** | One service on several nodes, with traffic balanced across them over a WireGuard mesh |
 | **Gateway** | Optional: point every domain at the master, which forwards each request over the mesh to the nodes that run the service |
+| **GitLab CI/CD** | A per-service deploy hook: a pipeline builds and pushes the image, then tells GoPloy to roll out the new tag. *New Service* generates the `.gitlab-ci.yml` |
 | **Operate** | Live build and runtime logs, node and service metrics, OOM-kill detection, web terminal, cron jobs and workers |
 | **Data** | Managed databases, encrypted environment variables, S3 snapshots of the master state |
 | **Teams** | Roles, invite links, passkeys, 2FA, audit log, deployment alerts to Discord, Slack and Telegram |

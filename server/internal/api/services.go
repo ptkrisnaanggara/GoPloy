@@ -881,6 +881,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				_ = orch.DispatchToServiceNodes(r.Context(), srv, "goploy-app-"+srv.Slug, "remove")
 				orch.RemoveGatewayRoute(r.Context(), srv)
 			}
+			_ = orch.DisableDeployHook(r.Context(), id)
 
 			if err := orch.Queries().DeleteService(r.Context(), id); err != nil {
 				RespondError(w, http.StatusInternalServerError, err.Error())

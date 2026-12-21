@@ -1,5 +1,5 @@
 import Link from "next/link"
-import { GitBranch, Globe, Layers, Package } from "lucide-react"
+import { GitBranch, Globe, Layers, Package, Workflow } from "lucide-react"
 
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
@@ -7,6 +7,7 @@ import {
   SearchableSelect,
   type SelectOption,
 } from "@/components/ui/searchable-select"
+import { gitlabImageRepository } from "@/lib/ci-templates"
 import {
   sourceModesFor,
   type GitHubAccountGroup,
@@ -43,6 +44,11 @@ const SOURCE_MODE_UI: Record<
     aria: "Deploy from Public Git URL",
     icon: <Globe className="size-3.5 shrink-0" />,
   },
+  gitlab_ci: {
+    label: "GitLab CI/CD",
+    aria: "Deploy from GitLab CI/CD",
+    icon: <Workflow className="size-3.5 shrink-0" />,
+  },
   template: {
     label: "Template",
     aria: "Deploy from Stack Template",
@@ -55,6 +61,7 @@ interface SourceSectionProps extends SectionProps {
   onAccountChange: (account: string) => void
   onRepoChange: (repo: string) => void
   onPublicUrlChange: (url: string) => void
+  onGitlabProjectChange: (path: string) => void
   onImageChange: (image: string) => void
   onTemplateChange: (id: string) => void
 }
@@ -102,6 +109,7 @@ export function SourceSection({
   onAccountChange,
   onRepoChange,
   onPublicUrlChange,
+  onGitlabProjectChange,
   onImageChange,
   onTemplateChange,
 }: SourceSectionProps) {
@@ -270,6 +278,79 @@ export function SourceSection({
             </FieldError>
           </Field>
           {branchField("Branch / Tag / Ref", "service-public")}
+        </div>
+      )}
+
+      {form.type !== SERVICE_TYPE.IMAGE && form.sourceMode === "gitlab_ci" && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
+            <Field data-invalid={Boolean(errors.gitlabProject)}>
+              <FieldLabel className="text-xs">GitLab project path</FieldLabel>
+              <div className="relative">
+                <Workflow className="absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" />
+                <Input
+                  required
+                  placeholder="acme/partner-dashboard"
+                  value={form.gitlabProject}
+                  onChange={(e) => onGitlabProjectChange(e.target.value)}
+                  aria-invalid={Boolean(errors.gitlabProject)}
+                  aria-describedby={
+                    errors.gitlabProject ? "service-gitlab-project-error" : undefined
+                  }
+                  className="pl-8 font-mono text-xs"
+                />
+              </div>
+              <FieldError id="service-gitlab-project-error" className="text-xs">
+                {errors.gitlabProject}
+              </FieldError>
+            </Field>
+            <Field data-invalid={Boolean(errors.gitlabRegistry)}>
+              <FieldLabel className="text-xs">Container registry</FieldLabel>
+              <Input
+                required
+                placeholder="registry.gitlab.com"
+                value={form.gitlabRegistry}
+                onChange={(e) => {
+                  set({ gitlabRegistry: e.target.value })
+                  clearError("gitlabRegistry")
+                }}
+                aria-invalid={Boolean(errors.gitlabRegistry)}
+                aria-describedby={
+                  errors.gitlabRegistry ? "service-gitlab-registry-error" : undefined
+                }
+                className="font-mono text-xs"
+              />
+              <FieldError id="service-gitlab-registry-error" className="text-xs">
+                {errors.gitlabRegistry}
+              </FieldError>
+            </Field>
+          </div>
+          {branchField("Deploy branch", "service-gitlab")}
+          <div className="space-y-1.5 border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+            <p>
+              The pipeline builds the image, pushes it to{" "}
+              <code className="font-mono text-foreground">
+                {form.gitlabProject.trim()
+                  ? gitlabImageRepository(form.gitlabRegistry || "registry.gitlab.com", form.gitlabProject)
+                  : "<registry>/<group>/<project>"}
+              </code>{" "}
+              and calls this service&apos;s deploy hook with the new tag. GoPloy
+              pulls and runs it; nothing is built on the nodes.
+            </p>
+            <p>
+              After you create the service, this dialog shows the deploy URL,
+              a one-time token and a ready{" "}
+              <code className="font-mono text-foreground">.gitlab-ci.yml</code>.
+              For a private registry, add its credentials under{" "}
+              <Link
+                href="/settings?tab=registries"
+                className="font-medium text-primary underline-offset-2 hover:underline"
+              >
+                Docker Registries
+              </Link>
+              .
+            </p>
+          </div>
         </div>
       )}
 

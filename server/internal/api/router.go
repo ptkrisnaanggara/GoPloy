@@ -74,6 +74,7 @@ func NewRouter(db *sql.DB, orch *orchestrator.Orchestrator) http.Handler {
 
 		if orch != nil {
 			registerPublicGitHubRoutes(r, orch)
+			registerPublicDeployHookRoutes(r, orch)
 			registerAuthRoutes(r, orch)
 
 			r.Group(func(r chi.Router) {
@@ -94,6 +95,7 @@ func NewRouter(db *sql.DB, orch *orchestrator.Orchestrator) http.Handler {
 				registerCronRoutes(r, orch)
 				registerIngressRoutes(r, orch)
 				registerGatewayRoutes(r, orch)
+				registerDeployHookRoutes(r, orch)
 			})
 		}
 	})

@@ -6,7 +6,9 @@ import type {
   SyncedGitRepo,
 } from "@/types/platform"
 
-export type SourceMode = "github" | "public_url" | "template"
+// gitlab_ci: GitLab CI/CD builds and pushes the image, then calls the
+// service's deploy hook; GoPloy only pulls and runs it.
+export type SourceMode = "github" | "public_url" | "gitlab_ci" | "template"
 export interface EnvVarRow {
   key: string
   value: string
@@ -23,6 +25,8 @@ export interface CreateServiceForm {
   selectedRepo: string
   gitBranch: string
   publicGitUrl: string
+  gitlabProject: string
+  gitlabRegistry: string
   dockerImage: string
   selectedComposeTemplate: string
   composeYaml: string
@@ -55,10 +59,11 @@ export function defaultTargetNode(nodes: { id: string }[]): string {
 export function sourceModesFor(type: ServiceType): SourceMode[] {
   if (type === SERVICE_TYPE.IMAGE) return []
   if (type === SERVICE_TYPE.COMPOSE) return ["github", "public_url", "template"]
-  return ["github", "public_url"]
+  return ["github", "public_url", "gitlab_ci"]
 }
 
-// Stack templates only exist for Compose; any other type falls back to GitHub.
+// Stack templates only exist for Compose and GitLab CI/CD only for
+// applications; any other combination falls back to GitHub.
 export function sourceModeForType(
   mode: SourceMode,
   type: ServiceType

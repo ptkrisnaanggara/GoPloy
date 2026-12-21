@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Deploy from GitLab CI/CD.** *New Service → Application → GitLab CI/CD* creates a service that
+  its pipeline deploys: GitLab builds and pushes the image, then calls the service's deploy hook
+  with the new tag. The dialog shows the deploy URL, a one-time token and a ready
+  `.gitlab-ci.yml`. Every application and image service has a *CI/CD deploy hook* card in its
+  settings to issue, rotate or disable the token, with the GitLab template and a curl command for
+  any other CI. The hook (`POST /api/v1/hooks/deploy/{id}`) only accepts a new tag of the
+  service's own image repository, or a commit for a git service; the token is stored as a hash.
+  See `docs/guides/gitlab-ci.mdx`.
+
+### Changed
+- The installer shows the GoPloy logo.
+
 ### Fixed
 - **HTTPS certificates were never issued.** The installer wrote `admin@goploy.local` as the
   Let's Encrypt contact, which Let's Encrypt refuses (`invalidContact`), so every domain kept
@@ -17,9 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The installer's closing summary pointed at `http://<server-ip>`, which answers 404 until the
   console has a domain. It now shows the SSH tunnel to open the console and where to set its
   domain, and the gRPC address workers join with.
-
-### Changed
-- The installer shows the GoPloy logo.
 
 ## [0.1.0] - 2026-12-21
 

@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { gitlabProjectProblem, registryHostProblem } from "@/lib/ci-templates"
 import { isValidGitRepositoryUrl } from "@/lib/git"
 import { SERVICE_TYPE } from "@/types/platform"
 
@@ -61,11 +62,13 @@ export const serviceSchema = z
       .string()
       .trim()
       .max(240, "Description must be 240 characters or fewer."),
-    sourceMode: z.enum(["github", "public_url", "template"]),
+    sourceMode: z.enum(["github", "public_url", "gitlab_ci", "template"]),
     selectedAccount: z.string().trim(),
     selectedRepo: z.string().trim(),
     gitBranch: z.string().trim(),
     publicGitUrl: z.string().trim(),
+    gitlabProject: z.string().trim().optional(),
+    gitlabRegistry: z.string().trim().optional(),
     dockerImage: z.string().trim(),
     domainsInput: z.string().trim(),
     rootDirectory: z.string().trim(),
@@ -153,7 +156,14 @@ export const serviceSchema = z
         }
       }
 
-      if (values.sourceMode !== "template") {
+      if (values.sourceMode === "gitlab_ci") {
+        const project = gitlabProjectProblem(values.gitlabProject ?? "")
+        if (project) fail("gitlabProject", project)
+        const registry = registryHostProblem(values.gitlabRegistry ?? "")
+        if (registry) fail("gitlabRegistry", registry)
+        const branch = branchProblem(values.gitBranch)
+        if (branch) fail("gitBranch", branch)
+      } else if (values.sourceMode !== "template") {
         const branch = branchProblem(values.gitBranch)
         if (branch) fail("gitBranch", branch)
         const root = rootDirectoryProblem(values.rootDirectory)

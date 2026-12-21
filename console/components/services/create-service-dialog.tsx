@@ -26,6 +26,9 @@ import {
   type CreateServiceForm,
 } from "@/lib/create-service"
 import { serviceSchema } from "@/lib/create-service-schema"
+import { DEFAULT_GITLAB_REGISTRY, gitlabImageRepository } from "@/lib/ci-templates"
+import { rotateDeployHook, type DeployHook } from "@/services/deploy-hook.service"
+import { DeployHookSetup } from "./deploy-hook-panel"
 import { buildGitHubCloneUrl, normalizeRepositoryUrl } from "@/lib/git"
 import { blocksNewDomains } from "@/lib/ingress"
 import { validatePortMapping } from "@/lib/ports"
@@ -85,6 +88,8 @@ function initialForm(
     selectedRepo: "",
     gitBranch: "main",
     publicGitUrl: "",
+    gitlabProject: "",
+    gitlabRegistry: DEFAULT_GITLAB_REGISTRY,
     dockerImage: "",
     selectedComposeTemplate: COMPOSE_TEMPLATES[0].id,
     composeYaml: COMPOSE_TEMPLATES[0].content,
@@ -142,6 +147,12 @@ function CreateServiceContent({
   )
   const [volumeError, setVolumeError] = React.useState<string | null>(null)
   const [submitError, setSubmitError] = React.useState<string | null>(null)
+  const [gitlabResult, setGitlabResult] = React.useState<{
+    hook?: DeployHook
+    error?: string
+    serviceName: string
+    branch: string
+  } | null>(null)
 
   const formRef = React.useRef<HTMLFormElement>(null)
   const pendingFocus = React.useRef(false)
@@ -242,6 +253,16 @@ function CreateServiceContent({
     )
   }
 
+  const handleGitlabProjectChange = (path: string) => {
+    clearError("gitlabProject")
+    const projectName = path.trim().split("/").filter(Boolean).pop()
+    set(
+      projectName && (!form.name || form.name === form.selectedRepo)
+        ? { gitlabProject: path, name: projectName, slug: slugify(projectName) }
+        : { gitlabProject: path }
+    )
+  }
+
   const handleImageChange = (value: string) => {
     clearError("dockerImage")
     const cleanName = value
@@ -295,7 +316,14 @@ function CreateServiceContent({
       return
     }
 
-    const isImageService = form.type === SERVICE_TYPE.IMAGE
+    const fromGitlabCi =
+      form.type !== SERVICE_TYPE.IMAGE && form.sourceMode === "gitlab_ci"
+    // GitLab CI/CD pushes an image and GoPloy pulls it, so the service is an
+    // image service whose tag the pipeline moves on every deploy.
+    const isImageService = form.type === SERVICE_TYPE.IMAGE || fromGitlabCi
+    const imageRef = fromGitlabCi
+      ? `${gitlabImageRepository(form.gitlabRegistry, form.gitlabProject)}:latest`
+      : form.dockerImage.trim()
     const gitRepoUrl = isImageService
       ? ""
       : form.sourceMode === "github"
@@ -352,17 +380,18 @@ function CreateServiceContent({
 
     const name = form.name.trim()
     setSubmitError(null)
+    let created: { id: string; slug: string; name: string }
     try {
-      await createServiceMutation.mutateAsync({
+      created = await createServiceMutation.mutateAsync({
         projectId,
         nodeId: form.targetNode,
         name,
         slug: form.slug || name.toLowerCase(),
-        type: form.type,
+        type: fromGitlabCi ? SERVICE_TYPE.IMAGE : form.type,
         repository: gitRepoUrl || "",
         branch: isImageService ? "" : form.gitBranch || "main",
         dockerfile: "",
-        image: isImageService ? form.dockerImage.trim() : "",
+        image: isImageService ? imageRef : "",
         // A Compose stack from git uses the repository's own compose file;
         // never substitute a sample stack the operator did not write.
         composeFile:
@@ -403,12 +432,41 @@ function CreateServiceContent({
       status: "success",
     })
 
+    if (fromGitlabCi) {
+      // Issue the token now so the pipeline can be wired up before the dialog
+      // closes. Issuing needs an admin; anyone else gets it from an admin later.
+      try {
+        const hook = await rotateDeployHook(created.id)
+        setGitlabResult({
+          hook,
+          serviceName: created.slug || name,
+          branch: form.gitBranch || "main",
+        })
+      } catch (err) {
+        setGitlabResult({
+          error:
+            err instanceof Error && err.message
+              ? err.message
+              : "Could not issue a deploy hook token.",
+          serviceName: created.slug || name,
+          branch: form.gitBranch || "main",
+        })
+      }
+      return
+    }
+
     onClose()
   }
 
   const copy = TYPE_COPY[form.type]
   const TypeIcon = TYPE_ICON[form.type]
   const section = { form, set, errors, clearError }
+
+  if (gitlabResult) {
+    return (
+      <GitLabCiReady result={gitlabResult} onDone={onClose} />
+    )
+  }
 
   return (
     <>
@@ -445,6 +503,7 @@ function CreateServiceContent({
           onAccountChange={handleAccountChange}
           onRepoChange={handleRepoChange}
           onPublicUrlChange={handlePublicUrlChange}
+          onGitlabProjectChange={handleGitlabProjectChange}
           onImageChange={handleImageChange}
           onTemplateChange={handleTemplateChange}
         />
@@ -489,8 +548,84 @@ function CreateServiceContent({
         >
           <Rocket className="size-3.5" />
           <span>
-            {createServiceMutation.isPending ? "Deploying..." : "Deploy"}
+            {form.type !== SERVICE_TYPE.IMAGE && form.sourceMode === "gitlab_ci"
+              ? createServiceMutation.isPending
+                ? "Creating..."
+                : "Create and connect"
+              : createServiceMutation.isPending
+                ? "Deploying..."
+                : "Deploy"}
           </span>
+        </Button>
+      </DialogFooter>
+    </>
+  )
+}
+
+/** Shown after a GitLab CI/CD service is created: what to paste into GitLab. */
+function GitLabCiReady({
+  result,
+  onDone,
+}: {
+  result: { hook?: DeployHook; error?: string; serviceName: string; branch: string }
+  onDone: () => void
+}) {
+  return (
+    <>
+      <div className="border-b border-border px-6 py-4 pr-12">
+        <DialogHeader className="min-w-0 gap-1 p-0">
+          <DialogTitle className="text-base font-semibold text-foreground">
+            Connect GitLab CI/CD
+          </DialogTitle>
+          <DialogDescription className="text-xs text-muted-foreground">
+            {result.serviceName} is created. It deploys when its pipeline
+            calls the deploy hook.
+          </DialogDescription>
+        </DialogHeader>
+      </div>
+      <div className="max-h-[min(66vh,calc(100dvh-16rem))] space-y-5 overflow-y-auto px-6 py-5">
+        {result.hook ? (
+          <>
+            <ol className="list-decimal space-y-1 pl-4 text-xs text-muted-foreground">
+              <li>
+                In GitLab, open{" "}
+                <span className="font-medium text-foreground">
+                  Settings → CI/CD → Variables
+                </span>{" "}
+                and add the two values below. Mark the token Masked and
+                Protected.
+              </li>
+              <li>
+                Commit the <code className="font-mono">.gitlab-ci.yml</code>{" "}
+                below to the root of the repository, next to its Dockerfile.
+              </li>
+              <li>
+                Push to <code className="font-mono">{result.branch}</code>.
+                The deployment appears under this service&apos;s Deployments.
+              </li>
+            </ol>
+            <DeployHookSetup
+              hook={result.hook}
+              token={result.hook.token}
+              kind="image"
+              serviceName={result.serviceName}
+              branch={result.branch}
+            />
+          </>
+        ) : (
+          <p
+            role="alert"
+            className="border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-400"
+          >
+            The service is created, but its deploy hook token was not issued:{" "}
+            {result.error} An admin can issue it under the service&apos;s
+            Settings → General → CI/CD deploy hook.
+          </p>
+        )}
+      </div>
+      <DialogFooter className="flex-row items-center justify-end gap-2 border-t border-border bg-card/40 px-6 py-3.5">
+        <Button size="sm" className="text-xs font-semibold" onClick={onDone}>
+          Done
         </Button>
       </DialogFooter>
     </>
