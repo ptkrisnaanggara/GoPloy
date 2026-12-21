@@ -76,6 +76,7 @@ deployment.
 | **Releases** | Health-checked switchover, automatic rollback, deploy on push or tag |
 | **Routing** | Traefik per node, automatic HTTPS with Let's Encrypt, several domains per service |
 | **Scale out** | One service on several nodes, with traffic balanced across them over a WireGuard mesh |
+| **Gateway** | Optional: point every domain at the master, which forwards each request over the mesh to the nodes that run the service |
 | **Operate** | Live build and runtime logs, node and service metrics, OOM-kill detection, web terminal, cron jobs and workers |
 | **Data** | Managed databases, encrypted environment variables, S3 snapshots of the master state |
 | **Teams** | Roles, invite links, passkeys, 2FA, audit log, deployment alerts to Discord, Slack and Telegram |
@@ -230,7 +231,16 @@ same release, and any node that receives a request can hand it to the others ove
 Point the domain at one node or at all of them (DNS round-robin or a load balancer).
 Databases, Compose stacks and services with volumes stay on one node.
 
-### 7. Operate
+### 7. Put every domain on one address (optional)
+
+Under **Settings → Domains & gateway**, switch on **Route all domains through the master**.
+Every service domain then points at the master's IP; Traefik on the master holds the
+certificates and forwards each request over the mesh to the nodes that run the service. The
+other nodes no longer need ports 80 and 443 open. The master becomes the single entry point, so
+size it for the traffic. See the
+[gateway guide](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/guides/gateway.mdx).
+
+### 8. Operate
 
 - **Dashboard** and **Monitoring** show load per node and for the whole cluster.
 - **Deployments** lists the queue and release history; **Inspect** opens the logs of a release.

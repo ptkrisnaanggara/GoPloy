@@ -72,7 +72,8 @@ whatever sits in front of the nodes.
 
 ## Getting traffic to the nodes
 
-Point the service's domain at the nodes, with any of:
+The simplest way is the [gateway](/guides/gateway): every domain points at the master, which
+forwards each request over the mesh. Without it, point the service's domain at the nodes, with any of:
 
 - **DNS round-robin**: one `A` record per node address.
 - **Cloudflare Load Balancing** or a similar health-checked DNS service.

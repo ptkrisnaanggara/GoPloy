@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   few seconds. Needs UDP port 51820 between the nodes; `GOPLOY_MESH_DISABLED=true` opts a node out.
   Existing nodes need the `mesh` entry point and port 8088 in their Traefik setup (re-run the
   installer).
+- **Gateway on the master.** *Settings → Domains & gateway* (or `PUT /api/v1/gateway`) sends
+  every service domain to the master: point all DNS records at one address, and Traefik on the
+  master holds the certificates and forwards each request over the mesh to the nodes that run
+  the service, balanced across them. The other nodes keep only their `sslip.io` names and no
+  longer need ports 80 and 443 open. It waits until the master is in the mesh; databases and
+  Compose stacks keep routing on their own node. See `docs/guides/gateway.mdx`.
 
 ### Changed
 - **New name and mark.** The project is now GoPloy, with its own logo. Go modules live under

@@ -177,7 +177,7 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 	// the request with the service, because each node answers on its own sslip.io name and a host
 	// rule would not match the other nodes' names.
 	remoteServers := cleanServers(cfg.RemoteServers)
-	if cfg.MeshRouting {
+	if cfg.MeshRouting && !cfg.GatewayOnly {
 		b.WriteString(fmt.Sprintf("    %s-mesh:\n", configName))
 		b.WriteString(fmt.Sprintf("      rule: \"Header(`%s`, `%s`)\"\n", MeshServiceHeader, meshServiceName(cfg)))
 		b.WriteString("      entryPoints:\n        - " + MeshEntryPoint + "\n")
@@ -206,7 +206,7 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 		writeLoadBalancer(&b, cfg, containerHost, remote)
 	}
 	writeService(configName, remoteServers)
-	if cfg.MeshRouting {
+	if cfg.MeshRouting && !cfg.GatewayOnly {
 		writeService(configName+"-local", nil)
 	}
 
@@ -258,6 +258,11 @@ func writeLoadBalancer(b *strings.Builder, cfg RouteConfig, containerHost string
 				b.WriteString(fmt.Sprintf("            %s: \"%s\"\n", MeshServiceHeader, meshServiceName(cfg)))
 			}
 		}
+		if cfg.GatewayOnly && len(remote) == 0 {
+			// No node has gone live with the service yet: answer 503 until one does.
+			b.WriteString("        servers: []\n")
+			return
+		}
 		b.WriteString("        servers:\n")
 		var serverHosts []string
 		for _, h := range cfg.ContainerNames {
@@ -267,6 +272,9 @@ func writeLoadBalancer(b *strings.Builder, cfg RouteConfig, containerHost string
 		}
 		if len(serverHosts) == 0 {
 			serverHosts = []string{containerHost}
+		}
+		if cfg.GatewayOnly {
+			serverHosts = nil
 		}
 		for _, h := range serverHosts {
 			b.WriteString(fmt.Sprintf("          - url: \"http://%s:%d\"\n", h, cfg.TargetPort))
@@ -280,6 +288,9 @@ func writeLoadBalancer(b *strings.Builder, cfg RouteConfig, containerHost string
 // meshServiceName is the value of MeshServiceHeader for a service: its config name, which is the
 // same on every node.
 func meshServiceName(cfg RouteConfig) string {
+	if cfg.MeshService != "" {
+		return SanitizeName(cfg.MeshService)
+	}
 	if cfg.ConfigName != "" {
 		return SanitizeName(cfg.ConfigName)
 	}

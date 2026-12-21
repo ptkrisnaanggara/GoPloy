@@ -102,8 +102,8 @@ export function SettingsNav({
       },
       {
         id: SETTINGS_SECTION.DOMAIN,
-        label: "Cluster Domain",
-        description: "Console domain & TLS certs",
+        label: "Domains & gateway",
+        description: "Console domain, TLS and the gateway",
         icon: Globe,
       },
       {

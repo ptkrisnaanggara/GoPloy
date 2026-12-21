@@ -39,6 +39,12 @@ type RouteConfig struct {
 	// point, and sends part of its own traffic to RemoteServers, the other nodes' mesh addresses.
 	MeshRouting   bool
 	RemoteServers []string
+	// MeshService is the value of MeshServiceHeader for the service, when it differs from
+	// ConfigName (a gateway file is named after the service with a suffix).
+	MeshService string
+	// GatewayOnly writes routes on the gateway node for a service that does not run there: its
+	// domains go to RemoteServers only, and the node takes no mesh traffic for it.
+	GatewayOnly bool
 }
 
 // MeshEntryPoint is the Traefik entry point for traffic forwarded by other nodes over the mesh.

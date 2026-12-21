@@ -3184,6 +3184,52 @@ paths:
           description: Operation succeeded
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/gateway:
+    get:
+      summary: Get the gateway status
+      description: The gateway is the master node taking every service's domains and forwarding each request over the WireGuard mesh to the nodes that run the service. `active` is true once the gateway is enabled and the master is online and in the mesh; until then `reason` says what is missing and every node keeps routing its own domains.
+      operationId: getGateway
+      tags:
+      - Settings
+      responses:
+        '200':
+          description: The gateway status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayStatus'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    put:
+      summary: Turn the gateway on or off
+      description: Moves every service's routes at once. With the gateway on, point every service domain at `address`; databases and Compose stacks keep routing on their own node. Admin only.
+      operationId: updateGateway
+      tags:
+      - Settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - enabled
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: The new gateway status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayStatus'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
   /api/v1/settings:
     get:
       summary: List all settings
@@ -3842,6 +3888,24 @@ components:
           schema:
             $ref: '#/components/schemas/SuccessResponse'
   schemas:
+    GatewayStatus:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        active:
+          type: boolean
+          description: Enabled, and the master is online and in the mesh.
+        nodeId:
+          type: string
+        nodeName:
+          type: string
+        address:
+          type: string
+          description: The master's public address, which every service domain should point at.
+        reason:
+          type: string
+          description: Why an enabled gateway is not active.
     ServicePlacements:
       type: object
       properties:

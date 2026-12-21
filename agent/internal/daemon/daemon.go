@@ -1218,6 +1218,11 @@ type routeSyncPayload struct {
 	// MeshRouting and RemoteServers are set for a service on several nodes.
 	MeshRouting   bool     `json:"meshRouting,omitempty"`
 	RemoteServers []string `json:"remoteServers,omitempty"`
+	// ConfigName, MeshService and GatewayOnly are set for the routes the master writes as the
+	// gateway of a service that runs on other nodes.
+	ConfigName  string `json:"configName,omitempty"`
+	MeshService string `json:"meshService,omitempty"`
+	GatewayOnly bool   `json:"gatewayOnly,omitempty"`
 }
 
 // ApplyRouteSyncAction decodes a sync-routes action payload and writes or removes the
@@ -1236,8 +1241,12 @@ func ApplyRouteSyncAction(ctx context.Context, dockerCli *docker.Client, dynamic
 		return fmt.Errorf("sync-routes requires a serviceName")
 	}
 
+	configName := serviceName
+	if c := strings.TrimSpace(payload.ConfigName); c != "" {
+		configName = c
+	}
 	if len(payload.Domains) == 0 && len(payload.Routes) == 0 && len(payload.PathRoutes) == 0 {
-		return traefik.RemoveDynamicConfig(dynamicDir, serviceName)
+		return traefik.RemoveDynamicConfig(dynamicDir, configName)
 	}
 
 	targetPort := payload.TargetPort
@@ -1282,7 +1291,7 @@ func ApplyRouteSyncAction(ctx context.Context, dockerCli *docker.Client, dynamic
 
 	cfg := traefik.RouteConfig{
 		ServiceName:     serviceName,
-		ConfigName:      serviceName,
+		ConfigName:      configName,
 		ContainerName:   containerHost,
 		ContainerNames:  containerHosts,
 		Domains:         payload.Domains,
@@ -1294,6 +1303,8 @@ func ApplyRouteSyncAction(ctx context.Context, dockerCli *docker.Client, dynamic
 		MaintenanceMode: payload.MaintenanceMode,
 		MeshRouting:     payload.MeshRouting,
 		RemoteServers:   payload.RemoteServers,
+		MeshService:     payload.MeshService,
+		GatewayOnly:     payload.GatewayOnly,
 	}
 	return traefik.WriteDynamicConfig(dynamicDir, cfg)
 }

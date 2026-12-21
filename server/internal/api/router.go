@@ -93,6 +93,7 @@ func NewRouter(db *sql.DB, orch *orchestrator.Orchestrator) http.Handler {
 				registerRegistryRoutes(r, orch)
 				registerCronRoutes(r, orch)
 				registerIngressRoutes(r, orch)
+				registerGatewayRoutes(r, orch)
 			})
 		}
 	})

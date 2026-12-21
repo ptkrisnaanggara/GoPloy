@@ -202,33 +202,24 @@ func (o *Orchestrator) MeshServersFor(ctx context.Context, srv db.Service, nodeI
 	if len(nodes) < 2 {
 		return nil
 	}
-	var out []string
-	for _, other := range nodes {
-		if other == nodeID {
-			continue
-		}
-		var meshIP, status string
-		err := o.db.QueryRowContext(ctx,
-			`SELECT m.mesh_ip, n.status FROM node_mesh m JOIN nodes n ON n.id = m.node_id WHERE m.node_id = ?`,
-			other).Scan(&meshIP, &status)
-		if err != nil || status == "offline" {
-			continue
-		}
-		if !o.nodeHasRelease(ctx, srv, other) {
-			continue
-		}
-		out = append(out, fmt.Sprintf("http://%s:%d", meshIP, MeshHTTPPort))
-	}
-	return out
+	return o.meshServersOf(ctx, srv, nodes, nodeID)
 }
 
-// ResyncMeshRoutes refreshes the routes of every service that runs on more than one node and has
-// a release on nodeID, so the other nodes add or drop it as a backend. It is called when a node
+// ResyncMeshRoutes refreshes the routes of every service that runs on more than one node, or goes
+// through the gateway, and has a release on nodeID, so the other nodes add or drop it as a backend. It is called when a node
 // joins the mesh, goes offline or comes back.
 func (o *Orchestrator) ResyncMeshRoutes(ctx context.Context, nodeID string) {
+	gw := o.GatewayStatus(ctx)
+	if gw.Enabled && nodeID == gw.NodeID {
+		// The gateway joined, left or came back: every service routes through it or stops to.
+		o.ResyncAllRoutes(ctx)
+		return
+	}
+	// Through the gateway, a service on one node also needs its routes refreshed, so the
+	// gateway adds or drops that node.
 	rows, err := o.db.QueryContext(ctx, `
-		SELECT DISTINCT s.id FROM services s JOIN service_placements p ON p.service_id = s.id
-		WHERE s.node_id = ? OR p.node_id = ?`, nodeID, nodeID)
+		SELECT DISTINCT s.id FROM services s LEFT JOIN service_placements p ON p.service_id = s.id
+		WHERE (p.service_id IS NOT NULL OR ?) AND (s.node_id = ? OR p.node_id = ?)`, gw.Active, nodeID, nodeID)
 	if err != nil {
 		return
 	}

@@ -11,6 +11,7 @@ import {
 } from "lucide-react"
 import { z } from "zod"
 
+import { GatewayCard } from "@/components/settings/gateway-card"
 import { SettingsSectionHeader } from "@/components/settings/settings-section-header"
 import { Button } from "@/components/ui/button"
 import {
@@ -338,6 +339,8 @@ export function DomainPanel() {
           </FieldGroup>
         </form>
       </div>
+
+      <GatewayCard />
 
       <div className="flex items-center justify-between gap-4 border border-border bg-card tk-enter p-5 sm:p-6">
         <label

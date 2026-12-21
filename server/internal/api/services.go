@@ -879,6 +879,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 			nodeIDs := orch.ServiceNodeIDs(r.Context(), srv)
 			if srv.ID != "" && srv.NodeID != "" && srv.Slug != "" {
 				_ = orch.DispatchToServiceNodes(r.Context(), srv, "goploy-app-"+srv.Slug, "remove")
+				orch.RemoveGatewayRoute(r.Context(), srv)
 			}
 
 			if err := orch.Queries().DeleteService(r.Context(), id); err != nil {

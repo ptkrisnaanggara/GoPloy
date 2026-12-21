@@ -903,6 +903,11 @@ type ServiceRouteSyncPayload struct {
 	// traffic that other nodes forward over the mesh, and RemoteServers are those other nodes.
 	MeshRouting   bool     `json:"meshRouting,omitempty"`
 	RemoteServers []string `json:"remoteServers,omitempty"`
+	// ConfigName, MeshService and GatewayOnly are set for the gateway's file of a service that
+	// runs on other nodes; an empty Domains list with ConfigName removes that file.
+	ConfigName  string `json:"configName,omitempty"`
+	MeshService string `json:"meshService,omitempty"`
+	GatewayOnly bool   `json:"gatewayOnly,omitempty"`
 }
 
 // SyncServiceRoutes pushes the service's current domains and maintenance state directly to the
@@ -1004,10 +1009,32 @@ func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) 
 	}
 
 	nodes := o.ServiceNodeIDs(ctx, srv)
-	if len(nodes) > 1 {
-		payload.MeshRouting = true
-		payload.RemoteServers = o.MeshServersFor(ctx, srv, srv.NodeID)
-		if payloadBytes, err = json.Marshal(payload); err != nil {
+	gw, viaGateway := o.gatewayFor(ctx, srv)
+	shared := make([]string, 0, len(domainList))
+	for _, d := range domainList {
+		if d != canonicalDomain {
+			shared = append(shared, d)
+		}
+	}
+	gatewayBase := payload
+	gatewayBase.Domains = shared
+	// onNode is the payload for one node of the service. Through the gateway, a node other than
+	// the gateway keeps only its own sslip.io name; the gateway takes the operator's domains.
+	onNode := func(nodeID, canonical string) ServiceRouteSyncPayload {
+		p := payload
+		p.Domains = append(append([]string(nil), shared...), canonical)
+		if viaGateway && nodeID != gw {
+			p.Domains = nodeOnlyDomains(p.Domains)
+			p.PathRoutes = nil
+		}
+		if len(nodes) > 1 || viaGateway {
+			p.MeshRouting = true
+			p.RemoteServers = o.MeshServersFor(ctx, srv, nodeID)
+		}
+		return p
+	}
+	if len(nodes) > 1 || viaGateway {
+		if payloadBytes, err = json.Marshal(onNode(srv.NodeID, canonicalDomain)); err != nil {
 			return err
 		}
 	}
@@ -1015,21 +1042,13 @@ func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) 
 
 	// Extra nodes route the same domains, each under its own sslip.io name. Best effort: a node
 	// that misses this gets its routes again with the next deploy.
-	if len(nodes) > 1 {
-		shared := make([]string, 0, len(domainList))
-		for _, d := range domainList {
-			if d != canonicalDomain {
-				shared = append(shared, d)
-			}
+	for _, nodeID := range nodes[min(1, len(nodes)):] {
+		if b, err := json.Marshal(onNode(nodeID, o.nodeCanonicalDomain(ctx, srv.Slug, nodeID))); err == nil {
+			_ = o.DispatchContainerAction(ctx, nodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(b))
 		}
-		for _, nodeID := range nodes[1:] {
-			p := payload
-			p.Domains = append(append([]string(nil), shared...), o.nodeCanonicalDomain(ctx, srv.Slug, nodeID))
-			p.RemoteServers = o.MeshServersFor(ctx, srv, nodeID)
-			if b, err := json.Marshal(p); err == nil {
-				_ = o.DispatchContainerAction(ctx, nodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(b))
-			}
-		}
+	}
+	if viaGateway && routes == nil {
+		o.syncGatewayRoute(ctx, srv, gatewayBase, nodes)
 	}
 	return primaryErr
 }
@@ -1647,7 +1666,9 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 
 		// A service on several nodes also takes the traffic other nodes forward over the mesh,
 		// and sends part of its own traffic to the nodes that already run a release.
-		meshRouting := len(o.ServiceNodeIDs(bgCtx, srv)) > 1
+		// Through the gateway, a service on one node takes the gateway's traffic over the mesh too.
+		gatewayID, viaGateway := o.gatewayFor(bgCtx, srv)
+		meshRouting := len(o.ServiceNodeIDs(bgCtx, srv)) > 1 || viaGateway
 		if meshRouting {
 			envMap["_GOPLOY_MESH_ROUTING"] = "true"
 			setMeshServersEnv(envMap, o.MeshServersFor(bgCtx, srv, srv.NodeID))
@@ -1671,12 +1692,20 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 			PublishToHost: srv.PublishToHost != 0,
 		}
 
+		// A node other than the gateway keeps only its own names; the gateway has the domains.
+		primaryReq := deployReq
+		if viaGateway && srv.NodeID != gatewayID {
+			primaryReq = proto.Clone(deployReq).(*goployv1.DeployRequest)
+			primaryReq.Domains = nodeOnlyDomains(domainList)
+			delete(primaryReq.EnvVars, "_GOPLOY_PATH_ROUTES")
+		}
+
 		select {
 		case sess.TaskChan <- &goployv1.MasterTask{
 			TaskId: depID,
 			NodeId: sess.NodeID,
 			Task: &goployv1.MasterTask_Deploy{
-				Deploy: deployReq,
+				Deploy: primaryReq,
 			},
 		}:
 		case <-time.After(5 * time.Second):
@@ -1699,6 +1728,10 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 		for _, t := range targets[1:] {
 			req := proto.Clone(deployReq).(*goployv1.DeployRequest)
 			req.Domains = append(append([]string(nil), userDomains...), o.nodeCanonicalDomain(bgCtx, srv.Slug, t.nodeID))
+			if viaGateway && t.nodeID != gatewayID {
+				req.Domains = nodeOnlyDomains(req.Domains)
+				delete(req.EnvVars, "_GOPLOY_PATH_ROUTES")
+			}
 			if meshRouting {
 				setMeshServersEnv(req.EnvVars, o.MeshServersFor(bgCtx, srv, t.nodeID))
 			}

@@ -1,0 +1,71 @@
+---
+title: "Gateway on the Master"
+description: "Point every domain at one address: the master takes all traffic and forwards it over the mesh to the nodes that run each service."
+---
+
+## What it does
+
+Without the gateway, each service's domain points at the node, or nodes, that run it, so
+different domains end up on different addresses. With the gateway on, **every domain points at
+the master**:
+
+```
+app.example.com  ─┐
+api.example.com  ─┼──► master Traefik (:80/:443, certificates) ──► WireGuard mesh ──► node-sg  (app)
+shop.example.com ─┘                                                               ├─► node-fra (api)
+                                                                                  └─► node-sg + node-nyc (shop, balanced)
+```
+
+- Traefik on the master holds the routes and the Let's Encrypt certificates for every service
+  domain. Because DNS points at one address, the HTTP-01 challenge always reaches it.
+- Each request is forwarded over the mesh to the nodes that run the service and have gone live
+  with it, tagged with the service so the node picks the right containers. A service on several
+  nodes is balanced across all of them.
+- The other nodes keep only their own `sslip.io` names. They no longer need ports `80` and
+  `443` open to the internet; only the mesh (UDP `51820`) has to reach them.
+
+## Turn it on
+
+1. Make sure the master is in the mesh: its agent needs UDP port `51820` like every other node,
+   and Traefik on the master needs the `mesh` entry point (see
+   [Running a Service on Several Nodes](/guides/multi-node#load-balancing-across-nodes)).
+2. In the console, open **Settings → Domains & gateway** and switch on **Route all domains
+   through the master**.
+3. Point the `A` record of every service domain at the address shown there (the master's public
+   IP).
+
+The status reads **Active** once the master is online and in the mesh. While it reads
+**Waiting**, nothing changes: every node keeps routing its own domains, and the card says what is
+missing.
+
+Turning the gateway off moves every domain back to the nodes that run the service. Point the DNS
+records back at those nodes before you do.
+
+With the API:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" https://console.example.com/api/v1/gateway
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"enabled": true}' https://console.example.com/api/v1/gateway
+```
+
+## What stays the same
+
+- **Databases** take TCP connections on their own node and are not routed through the gateway.
+- **Compose stacks** route their domains to several containers on their own node, so their
+  domains still point at that node.
+- A service that runs on the master itself is answered there directly.
+- Health checks: when the service has a health check path, Traefik on the master checks every
+  node through the mesh and stops sending traffic to a node whose replicas fail, within the
+  service's health check interval.
+
+## Trade-offs
+
+- **The master becomes the single entry point.** If the master is down, every domain is down,
+  even though the services keep running on their nodes. Keep a snapshot and a way to bring the
+  master back quickly, or leave the gateway off for services that must survive the master.
+- **All traffic passes through the master.** Size its CPU and bandwidth for the whole cluster's
+  traffic, not only for the console.
+- **One more hop.** A request to a node far from the master crosses the mesh to reach it, which
+  adds that distance to its latency.

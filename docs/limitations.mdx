@@ -35,7 +35,7 @@ install anything.
 - **Per-Node Traefik Ingress**: Every GoPloy node runs an independent local Traefik instance managing routes for containers residing on that specific node.
 - **Several nodes per service**: A stateless service can run on several nodes at once (see [Running a Service on Several Nodes](/guides/multi-node)); every node gets the same release and routes the same domains.
 - **Cross-node load balancing**: Nodes are joined by a WireGuard mesh, and each node's Traefik sends part of a multi-node service's traffic to the other nodes that run it, so any node can take the requests for the whole service.
-- **Limitation**: The mesh needs UDP port 51820 open between the nodes and the WireGuard module in the kernel (Linux 5.6+). There is no built-in global entry point: clients still reach the nodes through the service's DNS records, so losing the node a DNS record points at needs DNS failover or several records.
+- **Limitation**: The mesh needs UDP port 51820 open between the nodes and the WireGuard module in the kernel (Linux 5.6+). Without the [gateway](/guides/gateway), clients reach the nodes through the service's DNS records, so losing the node a DNS record points at needs DNS failover or several records. With the gateway, every domain points at the master, which then is the single entry point: if the master is down, every domain is down.
 - **Recommended Strategy**: Point the domain at more than one node (DNS round-robin or a health-checked DNS service such as Cloudflare Load Balancing), and set a health check path on the service so Traefik drops failed replicas on every node.
 
 ---
