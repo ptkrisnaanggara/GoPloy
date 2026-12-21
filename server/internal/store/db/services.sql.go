@@ -606,6 +606,10 @@ UPDATE services SET
     status = 'unhealthy',
     updated_at = CURRENT_TIMESTAMP
 WHERE node_id = ? AND status != 'stopped'
+  AND NOT EXISTS (
+      SELECT 1 FROM service_placements sp JOIN nodes n ON n.id = sp.node_id
+      WHERE sp.service_id = services.id AND n.status != 'offline'
+  )
 RETURNING id, project_id, node_id, name, slug, status
 `
 
@@ -655,6 +659,10 @@ UPDATE services SET
 WHERE status != 'stopped'
   AND status != 'unhealthy'
   AND node_id IN (SELECT id FROM nodes WHERE status = 'offline')
+  AND NOT EXISTS (
+      SELECT 1 FROM service_placements sp JOIN nodes n ON n.id = sp.node_id
+      WHERE sp.service_id = services.id AND n.status != 'offline'
+  )
 RETURNING id, project_id, node_id, name, slug, status
 `
 

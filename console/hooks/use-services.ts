@@ -11,6 +11,7 @@ import {
   getServiceCronRuns,
   getServiceCrons,
   getServiceMetrics,
+  getServicePlacements,
   getServices,
   restoreServiceBackup,
   saveServiceBackups,
@@ -19,6 +20,7 @@ import {
   triggerServiceCron,
   updateService,
   updateServiceOps,
+  updateServicePlacements,
   updateServiceCron,
   type CreateServiceInput,
 } from "@/services/services.service"
@@ -37,6 +39,8 @@ export const serviceKeys = {
     [...serviceKeys.all, "metrics", serviceId, range] as const,
   backups: (serviceId: string) =>
     [...serviceKeys.all, "backups", serviceId] as const,
+  placements: (serviceId: string) =>
+    [...serviceKeys.all, "placements", serviceId] as const,
 }
 
 export function useServices(filters?: object) {
@@ -102,6 +106,27 @@ export function useUpdateServiceOps() {
       queryClient.invalidateQueries({
         queryKey: serviceKeys.detail(variables.id),
       })
+    },
+  })
+}
+
+export function useServicePlacements(serviceId: string) {
+  return useQuery({
+    queryKey: serviceKeys.placements(serviceId),
+    queryFn: () => getServicePlacements(serviceId),
+    enabled: Boolean(serviceId),
+  })
+}
+
+export function useUpdateServicePlacements(serviceId: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: (nodeIds: string[]) =>
+      updateServicePlacements(serviceId, nodeIds),
+    onSuccess: (data) => {
+      queryClient.setQueryData(serviceKeys.placements(serviceId), data)
+      queryClient.invalidateQueries({ queryKey: serviceKeys.all })
     },
   })
 }

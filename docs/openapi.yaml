@@ -1620,6 +1620,68 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+  /api/v1/services/{id}/placements:
+    get:
+      summary: List the nodes a service runs on
+      description: The primary node comes first. `unsupported` says why the service stays on its primary node (databases, Compose stacks and services with volumes keep state on one disk).
+      operationId: getServicePlacements
+      tags:
+      - Services
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The service's nodes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServicePlacements'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    put:
+      summary: Set the nodes a service runs on
+      description: Send the complete list. The primary node always stays. Nodes taken off lose the service's container and routes right away; added nodes get the current release with the next deploy, and every node then routes the service's domains. Admin only.
+      operationId: updateServicePlacements
+      tags:
+      - Services
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - nodeIds
+              properties:
+                nodeIds:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: The service's nodes after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServicePlacements'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
   /api/v1/services/{id}/health-check/test:
     post:
       summary: Test service health check endpoint
@@ -3780,6 +3842,33 @@ components:
           schema:
             $ref: '#/components/schemas/SuccessResponse'
   schemas:
+    ServicePlacements:
+      type: object
+      properties:
+        nodes:
+          type: array
+          items:
+            type: object
+            properties:
+              nodeId:
+                type: string
+              name:
+                type: string
+              status:
+                type: string
+              primary:
+                type: boolean
+        unsupported:
+          type: string
+          description: Why the service cannot run on more than one node; absent when it can.
+        added:
+          type: array
+          items:
+            type: string
+        removed:
+          type: array
+          items:
+            type: string
     VisitorCountryStatus:
       type: object
       required:

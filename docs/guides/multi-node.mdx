@@ -1,0 +1,57 @@
+---
+title: "Running a Service on Several Nodes"
+description: "Spread one service over several servers and put a load balancer or DNS in front of them."
+---
+
+## What it does
+
+A service has one **primary node**, the node you picked when you created it. Under
+**Service Settings → General → Nodes** you can add more nodes. Every selected node then:
+
+- runs the same release with the same replica count (a Git service is cloned and built on each node, an image is pulled on each node);
+- gets the same environment variables, health check, limits and domains;
+- answers on its own `sslip.io` name, for example `web-198-51-100-7.sslip.io`, next to the service's own domains.
+
+A deploy goes to every node with a connected agent at once. It is **live only when every node went
+live**; if one node fails its health check, the whole deploy fails and the usual auto-rollback runs
+on all nodes. A node whose agent is offline is skipped and keeps its current release; the deploy
+log says so.
+
+Stopping, starting, restarting, deleting a service and changing its limits or domains apply to
+every node. Cron jobs and the web terminal stay on the primary node.
+
+A service is marked unhealthy only when **all** of its nodes are offline.
+
+## What it cannot do
+
+- **Databases, Compose stacks and services with volumes** stay on their primary node: their data
+  lives on one disk. The Nodes card says so and the API refuses the change.
+- Each node's Traefik only reaches the replicas on that node, so the traffic split is decided by
+  whatever sits in front of the nodes.
+
+## Spreading traffic
+
+Point the service's domain at every node, with any of:
+
+- **DNS round-robin**: one `A` record per node address.
+- **Cloudflare Load Balancing** or a similar health-checked DNS service.
+- **A load balancer** (HAProxy, NGINX, a cloud load balancer) with the nodes as its backends.
+
+Each node orders its own Let's Encrypt certificate for the domain over HTTP-01. With DNS
+round-robin the challenge can land on another node and fail; use a DNS challenge, a load balancer
+that terminates TLS, or keep the domain on HTTP behind a proxy that does.
+
+## API
+
+```bash
+# List the nodes of a service (primary first)
+curl -H "Authorization: Bearer $TOKEN" https://console.example.com/api/v1/services/$ID/placements
+
+# Run it on three nodes; send the complete list
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"nodeIds":["node-sg","node-fra","node-nyc"]}' \
+  https://console.example.com/api/v1/services/$ID/placements
+```
+
+Added nodes serve the service after the next deploy. Removed nodes lose its container and routes
+right away.

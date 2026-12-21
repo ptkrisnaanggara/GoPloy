@@ -20,6 +20,7 @@ import (
 	"github.com/ptkrisnaanggara/goploy/internal/security"
 	"github.com/ptkrisnaanggara/goploy/internal/store/db"
 	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 )
 
@@ -997,7 +998,27 @@ func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) 
 		return err
 	}
 
-	return o.DispatchContainerAction(ctx, srv.NodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(payloadBytes))
+	primaryErr := o.DispatchContainerAction(ctx, srv.NodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(payloadBytes))
+
+	// Extra nodes route the same domains, each under its own sslip.io name. Best effort: a node
+	// that misses this gets its routes again with the next deploy.
+	nodes := o.ServiceNodeIDs(ctx, srv)
+	if len(nodes) > 1 {
+		shared := make([]string, 0, len(domainList))
+		for _, d := range domainList {
+			if d != canonicalDomain {
+				shared = append(shared, d)
+			}
+		}
+		for _, nodeID := range nodes[1:] {
+			p := payload
+			p.Domains = append(append([]string(nil), shared...), o.nodeCanonicalDomain(ctx, srv.Slug, nodeID))
+			if b, err := json.Marshal(p); err == nil {
+				_ = o.DispatchContainerAction(ctx, nodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(b))
+			}
+		}
+	}
+	return primaryErr
 }
 
 // RecordSkippedDeployment persists a skipped deployment record when a webhook push does not match watch paths.
@@ -1172,6 +1193,8 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 			}
 			domainList = append(domainList, d.Domain)
 		}
+		// Every node of the service answers on the operator's domains plus its own sslip.io name.
+		userDomains := append([]string(nil), domainList...)
 
 		// Compute node IP & canonical domain (e.g. goploy-demo-hello-43-156-243-241.sslip.io)
 		if srv.Type != "database" {
@@ -1261,9 +1284,14 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 		doneCh := make(chan struct{})
 		var doneOnce sync.Once
 
-		sess.RegisterDeployLogCallback(depID, func(chunk *goployv1.DeployLogChunk) {
+		// onChunk records one log line. raw is the agent's own message (without the node label
+		// added on a multi-node deploy); final is true for the line that ends the whole deploy.
+		onChunk := func(chunk *goployv1.DeployLogChunk, raw string, final bool) {
 			if o.deployQ.isCancelled(depID) || pipeCtx.Err() != nil {
 				return
+			}
+			if final {
+				defer doneOnce.Do(func() { close(doneCh) })
 			}
 			now := time.Now().UTC()
 			nowStr := formatStepTime(now)
@@ -1278,8 +1306,8 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 			}
 
 			// Automatically update deployment and service commit metadata when reported by agent
-			if chunk.Step == "Clone" && strings.HasPrefix(chunk.Message, "HEAD commit ") {
-				parts := strings.TrimPrefix(chunk.Message, "HEAD commit ")
+			if chunk.Step == "Clone" && strings.HasPrefix(raw, "HEAD commit ") {
+				parts := strings.TrimPrefix(raw, "HEAD commit ")
 				hashAndRest := strings.SplitN(parts, ": ", 2)
 				if len(hashAndRest) > 0 {
 					extractedHash := strings.TrimSpace(hashAndRest[0])
@@ -1414,7 +1442,6 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 						"status":     "healthy",
 					},
 				})
-				doneOnce.Do(func() { close(doneCh) })
 			} else if chunk.IsError {
 				_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
 					ID:     srv.ID,
@@ -1427,10 +1454,78 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 						"status":     "error",
 					},
 				})
-				doneOnce.Do(func() { close(doneCh) })
 			}
-		})
-		defer sess.UnregisterDeployLogCallback(depID)
+		}
+
+		// The deploy goes to the primary node and to every extra node with a connected agent.
+		// It ends when each of them has gone live or failed, and is live only if all went live.
+		type deployTarget struct {
+			nodeID string
+			label  string
+			sess   *AgentSession
+		}
+		targets := []deployTarget{{nodeID: srv.NodeID, label: srv.NodeID, sess: sess}}
+		var skippedNodes []string
+		placed := o.ServiceNodeIDs(bgCtx, srv)
+		if len(placed) > 0 && placed[0] == srv.NodeID {
+			placed = placed[1:]
+		}
+		for _, nodeID := range placed {
+			label := nodeID
+			if n, err := o.queries.GetNodeByID(bgCtx, nodeID); err == nil && n.Name != "" {
+				label = n.Name
+			}
+			if s := o.GetAgentSession(nodeID); s != nil {
+				targets = append(targets, deployTarget{nodeID: nodeID, label: label, sess: s})
+			} else {
+				skippedNodes = append(skippedNodes, label)
+			}
+		}
+		multiNode := len(targets) > 1
+		if multiNode {
+			if n, err := o.queries.GetNodeByID(bgCtx, srv.NodeID); err == nil && n.Name != "" {
+				targets[0].label = n.Name
+			}
+		}
+
+		var termMu sync.Mutex
+		terminal := map[string]bool{}
+		anyFailed := false
+		forward := func(t deployTarget) func(chunk *goployv1.DeployLogChunk) {
+			return func(chunk *goployv1.DeployLogChunk) {
+				msg := chunk.Message
+				if multiNode {
+					msg = "[" + t.label + "] " + msg
+				}
+				step := chunk.Step
+				termMu.Lock()
+				ends := (chunk.IsError || step == "Live") && !terminal[t.nodeID]
+				if ends {
+					terminal[t.nodeID] = true
+					anyFailed = anyFailed || chunk.IsError
+				}
+				final := ends && len(terminal) == len(targets)
+				failed := anyFailed
+				termMu.Unlock()
+				// On a multi-node deploy, one node going live while others still run, or after
+				// another failed, is progress inside the deploy, not the end of it. A single-node
+				// deploy keeps every line as the agent sent it.
+				if multiNode && step == "Live" && (!final || failed) {
+					step = "Deploy"
+				}
+				onChunk(&goployv1.DeployLogChunk{Step: step, Message: msg, IsError: chunk.IsError}, chunk.Message, final)
+			}
+		}
+		for _, t := range targets {
+			t.sess.RegisterDeployLogCallback(depID, forward(t))
+			defer t.sess.UnregisterDeployLogCallback(depID)
+		}
+		for _, label := range skippedNodes {
+			onChunk(&goployv1.DeployLogChunk{
+				Step:    "Queued",
+				Message: fmt.Sprintf("[%s] Skipped: the agent is not connected, so this node keeps its current release", label),
+			}, "", false)
+		}
 
 		if srv.Type == "database" {
 			envMap["_GOPLOY_SERVICE_TYPE"] = "database"
@@ -1573,6 +1668,22 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 				Status: "error",
 			})
 			return
+		}
+
+		// The extra nodes get the same release, each with its own sslip.io name instead of the
+		// primary's, and no preview domain.
+		for _, t := range targets[1:] {
+			req := proto.Clone(deployReq).(*goployv1.DeployRequest)
+			req.Domains = append(append([]string(nil), userDomains...), o.nodeCanonicalDomain(bgCtx, srv.Slug, t.nodeID))
+			select {
+			case t.sess.TaskChan <- &goployv1.MasterTask{
+				TaskId: depID,
+				NodeId: t.sess.NodeID,
+				Task:   &goployv1.MasterTask_Deploy{Deploy: req},
+			}:
+			case <-time.After(5 * time.Second):
+				forward(t)(&goployv1.DeployLogChunk{Step: "Deploy", Message: "Error: Agent task queue full", IsError: true})
+			}
 		}
 
 		select {
@@ -1857,10 +1968,15 @@ func (o *Orchestrator) CancelDeployment(ctx context.Context, depID string) (db.D
 		activeCancel()
 	}
 
-	if wasRunning && srvErr == nil && srv.NodeID != "" && o.GetAgentSession(srv.NodeID) != nil {
-		cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = o.DispatchContainerAction(cancelCtx, srv.NodeID, depID, "cancel-deploy")
-		cancelTimeout()
+	if wasRunning && srvErr == nil {
+		for _, nodeID := range o.ServiceNodeIDs(ctx, srv) {
+			if o.GetAgentSession(nodeID) == nil {
+				continue
+			}
+			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = o.DispatchContainerAction(cancelCtx, nodeID, depID, "cancel-deploy")
+			cancelTimeout()
+		}
 	}
 
 	now := time.Now().UTC()

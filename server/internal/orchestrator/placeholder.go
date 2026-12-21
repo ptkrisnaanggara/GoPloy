@@ -32,6 +32,22 @@ func (o *Orchestrator) PlaceholderSync(ctx context.Context, nodeID string) (Plac
 	if err != nil {
 		return out, err
 	}
+	// Services whose primary node is elsewhere but that also run here answer on this node too.
+	if rows, err := o.db.QueryContext(ctx, `SELECT service_id FROM service_placements WHERE node_id = ?`, nodeID); err == nil {
+		var extra []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				extra = append(extra, id)
+			}
+		}
+		rows.Close()
+		for _, id := range extra {
+			if srv, err := o.queries.GetServiceByID(ctx, id); err == nil && srv.NodeID != nodeID && PlacementUnsupportedReason(srv) == "" {
+				services = append(services, srv)
+			}
+		}
+	}
 	console := o.consoleDomain(ctx)
 	node, nodeErr := o.queries.GetNodeByID(ctx, nodeID)
 	nodeIP := ""
@@ -191,7 +207,7 @@ func (o *Orchestrator) RemoveServiceRoutes(ctx context.Context, serviceID string
 	if err != nil {
 		return err
 	}
-	return o.DispatchContainerAction(ctx, srv.NodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(raw))
+	return o.DispatchToServiceNodes(ctx, srv, "goploy-app-"+srv.Slug, "sync-routes:"+string(raw))
 }
 
 // HasLiveDeployment reports whether the service has a deployment that went live, i.e. whether

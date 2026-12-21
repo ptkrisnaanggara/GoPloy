@@ -67,6 +67,7 @@
             "pages": [
               "guides/deployments",
               "guides/nodes",
+              "guides/multi-node",
               "guides/monitoring",
               "guides/backups",
               "guides/security",

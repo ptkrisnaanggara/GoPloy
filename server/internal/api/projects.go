@@ -322,8 +322,7 @@ func registerProjectRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				// Cascade delete all child services
 				for _, srv := range services {
 					if srv.NodeID != "" && srv.Slug != "" {
-						containerName := "goploy-app-" + srv.Slug
-						_ = orch.DispatchContainerAction(r.Context(), srv.NodeID, containerName, "remove")
+						_ = orch.DispatchToServiceNodes(r.Context(), srv, "goploy-app-"+srv.Slug, "remove")
 					}
 					_ = orch.Queries().DeleteServiceDomains(r.Context(), srv.ID)
 					_ = orch.Queries().DeleteServiceEnvVars(r.Context(), srv.ID)

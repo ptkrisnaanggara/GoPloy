@@ -201,10 +201,12 @@ type ServiceResponse struct {
 	// and one per container for Compose. Empty while the node is offline or the agent does not report it.
 	Containers []orchestrator.ContainerRuntime `json:"containers,omitempty"`
 	// Pinned services sort first in lists; Notes is the operator's own free-text note.
-	Pinned                  bool                              `json:"pinned"`
-	Notes                   string                            `json:"notes,omitempty"`
-	ProjectID               string                            `json:"projectId"`
-	NodeID                  string                            `json:"nodeId"`
+	Pinned    bool   `json:"pinned"`
+	Notes     string `json:"notes,omitempty"`
+	ProjectID string `json:"projectId"`
+	NodeID    string `json:"nodeId"`
+	// NodeIDs is every node the service runs on, its primary node (NodeID) first.
+	NodeIDs                 []string                          `json:"nodeIds,omitempty"`
 	NodeName                string                            `json:"nodeName,omitempty"`
 	Name                    string                            `json:"name"`
 	Slug                    string                            `json:"slug"`
@@ -636,7 +638,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				})
 			}
 
-			orch.RequestPlaceholderSync(srv.NodeID)
+			orch.RequestPlaceholderSyncForService(r.Context(), *srv)
 			RespondJSON(w, http.StatusCreated, mapServiceToResponse(*srv, req.Domains, envVars))
 		})
 
@@ -701,6 +703,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 			}
 
 			opsByService := loadServiceOps(r, orch)
+			placements := orch.AllExtraPlacements(r.Context())
 			latestDeps := make(map[string]DeploymentResponse)
 			if rows, err := orch.DB().QueryContext(r.Context(), `
 				SELECT id, service_id, commit_hash, commit_message, branch, author, status, url, steps, duration_ms, started_at, finished_at, created_at
@@ -772,6 +775,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 					sResp.LastDeployment = &latest
 				}
 				applyServiceOps(&sResp, opsByService)
+				applyPlacements(&sResp, placements)
 				res = append(res, sResp)
 			}
 			pinnedFirst(res)
@@ -845,6 +849,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 			})
 			applyOOM(&sResp, orch.OOMSummaries(r.Context())[srv.ID])
 			applyServiceOps(&sResp, loadServiceOps(r, orch))
+			applyPlacements(&sResp, orch.AllExtraPlacements(r.Context()))
 			if usage != nil {
 				sResp.Containers = orch.GetServiceContainerRuntimes(srv.ID, srv.Slug)
 			}
@@ -869,17 +874,20 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				targetName = srv.Name
 			}
 
-			// Clean up running container and Traefik routing on the agent node
+			// Clean up running containers and Traefik routing on every node of the service.
+			// The node list is read first: deleting the service drops its placements.
+			nodeIDs := orch.ServiceNodeIDs(r.Context(), srv)
 			if srv.ID != "" && srv.NodeID != "" && srv.Slug != "" {
-				containerName := "goploy-app-" + srv.Slug
-				_ = orch.DispatchContainerAction(r.Context(), srv.NodeID, containerName, "remove")
+				_ = orch.DispatchToServiceNodes(r.Context(), srv, "goploy-app-"+srv.Slug, "remove")
 			}
 
 			if err := orch.Queries().DeleteService(r.Context(), id); err != nil {
 				RespondError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			orch.RequestPlaceholderSync(srv.NodeID)
+			for _, nodeID := range nodeIDs {
+				orch.RequestPlaceholderSync(nodeID)
+			}
 
 			_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
 				Action:     "delete_service",
@@ -1173,7 +1181,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 					}
 					containerName := "goploy-app-" + srv.Slug
 					action := fmt.Sprintf("update-limits:%f:%d:%d", cpuVal, memVal, swapVal)
-					_ = orch.DispatchContainerAction(r.Context(), srv.NodeID, containerName, action)
+					_ = orch.DispatchToServiceNodes(r.Context(), srv, containerName, action)
 				}
 			}
 
@@ -1195,7 +1203,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				})
 				containerName := "goploy-app-" + srv.Slug
 				if targetStatus == "stopped" || action == "stop" {
-					_ = orch.DispatchContainerAction(r.Context(), srv.NodeID, containerName, "stop")
+					_ = orch.DispatchToServiceNodes(r.Context(), srv, containerName, "stop")
 					// A stopped service keeps no route, so its domains fall back to the placeholder
 					// instead of Traefik's bare 502.
 					_ = orch.RemoveServiceRoutes(r.Context(), id)
@@ -1204,7 +1212,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 					if srv.Status == "stopped" || action == "start" {
 						dispatchAction = "start"
 					}
-					dispatchErr := orch.DispatchContainerAction(r.Context(), srv.NodeID, containerName, dispatchAction)
+					dispatchErr := orch.DispatchToServiceNodes(r.Context(), srv, containerName, dispatchAction)
 					if action == "restart" && dispatchErr != nil {
 						// The restart did not happen, so the service is not healthy:
 						// put the previous status back and say so.
@@ -1212,7 +1220,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 							ID:     id,
 							Status: srv.Status,
 						})
-						orch.RequestPlaceholderSync(srv.NodeID)
+						orch.RequestPlaceholderSyncForService(r.Context(), srv)
 						RespondError(w, http.StatusBadGateway, "The agent did not restart the service: "+dispatchErr.Error())
 						return
 					}
@@ -1222,7 +1230,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 				}
 				srv.Status = targetStatus
 				// The placeholder says "stopped" or "not deployed" by the service's state.
-				orch.RequestPlaceholderSync(srv.NodeID)
+				orch.RequestPlaceholderSyncForService(r.Context(), srv)
 			}
 
 			if req.EnvVars != nil {
@@ -1296,7 +1304,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 						TargetService:   target,
 					})
 				}
-				orch.RequestPlaceholderSync(srv.NodeID)
+				orch.RequestPlaceholderSyncForService(r.Context(), srv)
 				if srv.Status == "healthy" || srv.Status == "running" || srv.Status == "maintenance" {
 					_ = orch.SyncServiceRoutes(r.Context(), id)
 				}
@@ -1339,6 +1347,8 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 		r.With(RequireAdmin).Get("/{id}/move-preview", handleMoveServicePreview(orch))
 		r.With(RequireAdmin).Post("/{id}/move", handleMoveService(orch))
 		r.With(RequireAdmin).Patch("/{id}/ops", handleUpdateServiceOps(orch))
+		r.Get("/{id}/placements", handleGetServicePlacements(orch))
+		r.With(RequireAdmin).Put("/{id}/placements", handleUpdateServicePlacements(orch))
 
 		r.Post("/{id}/maintenance", func(w http.ResponseWriter, r *http.Request) {
 			id := chi.URLParam(r, "id")

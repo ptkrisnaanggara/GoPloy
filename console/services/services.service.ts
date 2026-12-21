@@ -152,6 +152,44 @@ export async function moveService(
   return adaptService(moved)
 }
 
+export interface ServicePlacementNode {
+  nodeId: string
+  name: string
+  status: string
+  primary: boolean
+}
+
+export interface ServicePlacements {
+  nodes: ServicePlacementNode[]
+  /** Why the service stays on its primary node; absent when it can be spread. */
+  unsupported?: string
+  added?: string[]
+  removed?: string[]
+}
+
+/** Lists the nodes a service runs on, its primary node first. */
+export async function getServicePlacements(
+  id: string
+): Promise<ServicePlacements> {
+  return apiGet<ServicePlacements>(
+    `/services/${encodeURIComponent(id)}/placements`
+  )
+}
+
+/**
+ * Sets every node a service runs on. The primary node always stays; added nodes serve after the
+ * next deploy, removed ones lose the service right away.
+ */
+export async function updateServicePlacements(
+  id: string,
+  nodeIds: string[]
+): Promise<ServicePlacements> {
+  return apiPut<ServicePlacements>(
+    `/services/${encodeURIComponent(id)}/placements`,
+    { nodeIds }
+  )
+}
+
 /** Sets the pin state and/or operator note of a service. Only the fields passed change. */
 export async function updateServiceOps(
   id: string,
