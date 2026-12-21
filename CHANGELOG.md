@@ -36,5 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restore services from a snapshot or by recreating them.
 - The installer is served from this repository
   (`https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh`).
+- **Redesigned console.** A full-width top bar with breadcrumbs and search (⌘K), a grouped side
+  navigation that keeps the current page marked when collapsed, a blue-grey canvas with white
+  panels, Inter for text and Iosevka for values, and charts in a teal and blue palette. Light and
+  dark themes. "Logs" in the navigation is now "Audit log".
+
+### Fixed
+- Cluster charts on the Monitoring page showed a single point instead of their history: the
+  per-minute timestamps came back from SQLite as text and failed to scan.
 
 This release is developed from [Tako](https://github.com/gettako/tako) 0.5.0; see [NOTICE](NOTICE).

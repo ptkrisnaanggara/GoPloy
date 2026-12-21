@@ -24,7 +24,7 @@ export function MobileBottomBar({ onOpenMore }: { onOpenMore: () => void }) {
   return (
     <nav
       aria-label="Primary"
-      className="flex h-14 shrink-0 border-t border-border bg-background lg:hidden"
+      className="flex h-14 shrink-0 border-t border-border bg-card lg:hidden"
     >
       {primaryItems.map((item) => {
         const active = isNavigationItemActive(pathname, item.href)

@@ -171,7 +171,7 @@ function CopyIp({ node }: { node: ClusterNode }) {
 function agentText(node: ClusterNode): string {
   return node.agentConnected
     ? node.agentVersion || "connected"
-    : `offline, ${node.lastHeartbeat || "no heartbeat"}`
+    : `agent disconnected, ${node.lastHeartbeat || "no heartbeat"}`
 }
 
 function FleetTiles({ nodes }: { nodes: ClusterNode[] }) {

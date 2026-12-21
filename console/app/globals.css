@@ -5,7 +5,7 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-heading: var(--font-heading), var(--font-sans);
+  --font-heading: var(--font-sans);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono), ui-monospace, monospace;
   --text-xs: 0.78125rem;
@@ -19,7 +19,7 @@
   --default-transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
   --animate-pulse: tk-pulse 2s cubic-bezier(0.2, 0, 0, 1) infinite;
   --animate-ping: tk-pulse 2s cubic-bezier(0.2, 0, 0, 1) infinite;
-  --radius-xs: 0;
+  --radius-xs: 2px;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -52,23 +52,22 @@
   --color-card: var(--card);
   --color-foreground: var(--foreground);
   --color-background: var(--background);
-  --radius-sm: 0;
-  --radius-md: 0;
-  --radius-lg: 0;
-  --radius-xl: 0;
-  --radius-2xl: 0;
-  --radius-3xl: 0;
-  --radius-4xl: 0;
-  --shadow-2xs: none;
-  --shadow-xs: none;
-  --shadow-sm: none;
-  --shadow: none;
-  --shadow-md: none;
-  --shadow-lg: none;
-  --shadow-xl: none;
-  --shadow-2xl: none;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+  --radius-2xl: 8px;
+  --radius-3xl: 12px;
+  --radius-4xl: 12px;
+  --shadow-2xs: 0 1px 1px rgb(17 27 48 / 0.04);
+  --shadow-xs: 0 1px 2px rgb(17 27 48 / 0.06);
+  --shadow-sm: 0 1px 2px rgb(17 27 48 / 0.06), 0 2px 5px rgb(17 27 48 / 0.04);
+  --shadow: 0 1px 2px rgb(17 27 48 / 0.06), 0 2px 5px rgb(17 27 48 / 0.04);
+  --shadow-md: 0 2px 4px rgb(17 27 48 / 0.06), 0 6px 14px rgb(17 27 48 / 0.08);
+  --shadow-lg: 0 4px 8px rgb(17 27 48 / 0.08), 0 12px 28px rgb(17 27 48 / 0.12);
+  --shadow-xl: 0 4px 8px rgb(17 27 48 / 0.08), 0 12px 28px rgb(17 27 48 / 0.12);
+  --shadow-2xl: 0 8px 16px rgb(17 27 48 / 0.1), 0 24px 48px rgb(17 27 48 / 0.16);
   --shadow-inner: none;
-  --default-box-shadow: none;
 }
 
 :root {
@@ -143,25 +142,28 @@
 }
 
 /*
- * Flat tokens. Light is warm neutral, dark is slate. GoPloy terracotta is
- * reserved for primary actions, links, focus, the active menu marker and the
- * L corners on panels. Status colors stay separate from it.
+ * Console tokens. A Kibana-like operations console: a cool grey page, white
+ * panels with a 1px border, dense type, and one interactive blue for actions,
+ * links, focus and the current navigation item. The GoPloy orange belongs to
+ * the logo only. Status colors stay separate from the blue.
  */
 :root {
-  --tk-bg: #ffffff;
-  --tk-surface: #faf7f5;
-  --tk-line: #e7dfda;
-  --tk-line-strong: #d6ccc5;
-  --tk-fg: #171412;
-  --tk-fg-muted: #6b625c;
-  --tk-goploy: #c7512f;
-  --tk-goploy-hover: #a93f22;
-  --tk-goploy-tint: #fbeee9;
+  --tk-bg: #f6f8fc;
+  --tk-card: #ffffff;
+  --tk-surface: #eef2f8;
+  --tk-line: #d9e0ea;
+  --tk-line-strong: #c3ccd9;
+  --tk-fg: #1d2a3e;
+  --tk-fg-muted: #5a6677;
+  --tk-goploy: #0b64dd;
+  --tk-goploy-hover: #0a55bc;
+  --tk-goploy-tint: #e8f1ff;
   --tk-on-goploy: #ffffff;
-  --tk-ok: #2f7050;
-  --tk-warn: #8f6200;
-  --tk-danger: #b42318;
-  --tk-radius: 0px;
+  --tk-link: #0b64dd;
+  --tk-ok: #00786b;
+  --tk-warn: #8a5d00;
+  --tk-danger: #bd271e;
+  --tk-radius: 6px;
   --tk-ease: cubic-bezier(0.2, 0, 0, 1);
   --tk-dur-fast: 120ms;
   --tk-dur-base: 180ms;
@@ -169,29 +171,30 @@
 }
 
 .dark {
-  --tk-bg: #020617;
-  --tk-surface: #162036;
-  --tk-card: #0f172a;
-  --tk-line: #1e293b;
-  --tk-line-strong: #334155;
-  --tk-fg: #f1f5f9;
-  --tk-fg-muted: #94a3b8;
-  --tk-goploy: #e07856;
-  --tk-goploy-hover: #e98d6e;
-  --tk-goploy-tint: #2a1a16;
-  --tk-on-goploy: #020617;
-  --tk-ok: #6fb592;
-  --tk-warn: #d7a550;
-  --tk-danger: #f97066;
+  --tk-bg: #0b1628;
+  --tk-card: #111c2f;
+  --tk-surface: #18253b;
+  --tk-line: #26344b;
+  --tk-line-strong: #34445e;
+  --tk-fg: #e3e8f2;
+  --tk-fg-muted: #98a2b3;
+  --tk-goploy: #2b6fe0;
+  --tk-goploy-hover: #3b7cec;
+  --tk-goploy-tint: #16305a;
+  --tk-on-goploy: #ffffff;
+  --tk-link: #61a2ff;
+  --tk-ok: #4ad4be;
+  --tk-warn: #f3c35a;
+  --tk-danger: #ff7e75;
 }
 
 :root,
 .dark {
   --background: var(--tk-bg);
   --foreground: var(--tk-fg);
-  --card: var(--tk-card, var(--tk-bg));
+  --card: var(--tk-card);
   --card-foreground: var(--tk-fg);
-  --popover: var(--tk-card, var(--tk-bg));
+  --popover: var(--tk-card);
   --popover-foreground: var(--tk-fg);
   --muted: var(--tk-surface);
   --muted-foreground: var(--tk-fg-muted);
@@ -207,7 +210,7 @@
   --destructive: var(--tk-danger);
   --destructive-foreground: var(--tk-on-goploy);
   --radius: var(--tk-radius);
-  --sidebar: var(--tk-card, var(--tk-bg));
+  --sidebar: var(--tk-card);
   --sidebar-foreground: var(--tk-fg);
   --sidebar-primary: var(--tk-goploy);
   --sidebar-primary-foreground: var(--tk-on-goploy);
@@ -216,7 +219,10 @@
   --sidebar-border: var(--tk-line);
   --sidebar-ring: var(--tk-goploy);
   --chart-1: var(--tk-goploy);
-  --chart-2: var(--tk-fg-muted);
+  --chart-2: #54b399;
+  --chart-3: #d36086;
+  --chart-4: #9170b8;
+  --chart-5: #ca8eae;
   /* Hard-coded palette classes in shared components resolve to calm tones. */
   --color-emerald-400: var(--tk-ok);
   --color-emerald-500: var(--tk-ok);
@@ -228,10 +234,10 @@
   --color-rose-500: var(--tk-danger);
   --color-red-400: var(--tk-danger);
   --color-red-500: var(--tk-danger);
-  --color-sky-400: var(--tk-fg-muted);
-  --color-sky-500: var(--tk-fg-muted);
-  --color-blue-400: var(--tk-fg-muted);
-  --color-blue-500: var(--tk-fg-muted);
+  --color-sky-400: var(--tk-link);
+  --color-sky-500: var(--tk-link);
+  --color-blue-400: var(--tk-link);
+  --color-blue-500: var(--tk-link);
   /* Anything that is not a status tone falls back to neutral. */
   --color-purple-400: var(--tk-fg-muted);
   --color-purple-500: var(--tk-fg-muted);
@@ -266,9 +272,9 @@
   color: var(--tk-fg);
 }
 
-/* Links carry the GoPloy color. */
+/* Links use the link blue, which is lighter than the button fill in dark. */
 a[class*="underline-offset"]:not([class*="text-destructive"]) {
-  color: var(--tk-goploy);
+  color: var(--tk-link);
 }
 
 body {
@@ -280,13 +286,6 @@ body {
   ::before,
   ::after {
     @apply border-border outline-ring/50;
-    --tw-shadow: 0 0 #0000 !important;
-    --tw-shadow-colored: 0 0 #0000 !important;
-    --tw-inset-shadow: 0 0 #0000 !important;
-    --tw-inset-shadow-colored: 0 0 #0000 !important;
-  }
-  :where([class*="shadow"]):not(:focus-visible) {
-    box-shadow: none !important;
   }
   body {
     @apply bg-background text-foreground;
@@ -300,8 +299,7 @@ body {
   h3,
   h4,
   .font-heading {
-    letter-spacing: -0.02em;
-    word-spacing: 0.12em;
+    letter-spacing: -0.01em;
   }
   h1,
   h2,
@@ -490,14 +488,56 @@ table .text-sm {
   line-height: 1.25rem;
 }
 
-/* Small uppercase label. */
+/* Small section label: a short bold title, as in a dense ops console. */
 @utility tk-label {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-sans);
+  font-size: 12px;
   line-height: 16px;
-  font-weight: 400;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/*
+ * Shape and elevation. Panels are white on the grey page, so they carry a
+ * 6px radius and the small shadow that lifts them off it. Controls get a 4px
+ * radius; menus and dialogs float, so they get the larger shadows.
+ */
+@layer base {
+  /* Status dots: any small span is a round indicator, never a square. */
+  :where(span.size-1, span.size-1\.5, span.size-2, span.size-2\.5, span.size-3) {
+    border-radius: 9999px;
+  }
+  :where([class*="bg-card"][class*="border"]) {
+    border-radius: var(--radius-md);
+  }
+  :where(main [class*="bg-card"][class*="border"]) {
+    box-shadow: var(--shadow-xs);
+  }
+  :where(
+    [data-slot="button"],
+    [data-slot="input"],
+    [data-slot="textarea"],
+    [data-slot="input-group"],
+    [data-slot="tabs-list"],
+    [data-slot="tabs-trigger"],
+    [data-slot="dropdown-menu-item"],
+    [data-slot="command-item"],
+    kbd
+  ) {
+    border-radius: var(--radius-sm);
+  }
+  :where(
+    [data-slot="dropdown-menu-content"],
+    [data-slot="tooltip-content"],
+    [data-slot="command"]
+  ) {
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+  }
+  :where([data-slot="dialog-content"]) {
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-2xl);
+  }
 }
 
 /* Motion. Only state changes animate; reduced motion turns it all off. */

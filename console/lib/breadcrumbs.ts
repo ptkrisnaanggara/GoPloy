@@ -143,11 +143,11 @@ export function buildBreadcrumbs(
   }
 
   if (section === "monitor") {
-    return [{ label: "Monitor", href: "/monitor", isCurrent: true }]
+    return [{ label: "Monitoring", href: "/monitor", isCurrent: true }]
   }
 
   if (section === "audit-logs") {
-    return [{ label: "Audit Logs", href: "/audit-logs", isCurrent: true }]
+    return [{ label: "Audit log", href: "/audit-logs", isCurrent: true }]
   }
 
   if (section === "settings") {
@@ -160,7 +160,9 @@ export function buildBreadcrumbs(
 
   return [
     {
-      label: section.replace("-", " "),
+      label:
+        section.charAt(0).toUpperCase() +
+        section.slice(1).replace("-", " "),
       href: pathname as Route,
       isCurrent: true,
     },

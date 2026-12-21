@@ -8,7 +8,10 @@
   <meta property="og:title" content="GoPloy · Ship to every server you own" />
   <meta property="og:description" content="Self-hosted deploys across your own servers, with load balancing between nodes over a WireGuard mesh." />
   <meta property="og:type" content="website" />
-  <meta name="theme-color" content="#0b0c14" />
+  <meta property="og:image" content="img/dashboard-light.png" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111c2f" media="(prefers-color-scheme: dark)" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <style>
     @font-face {
@@ -18,159 +21,302 @@
       font-display: swap;
     }
     :root {
-      --ink: #0b0c14;
-      --ink-2: #12131d;
-      --ink-3: #1b1d2a;
-      --line: #262839;
-      --text: #ecedf3;
-      --muted: #9a9cb0;
-      --accent: #ff552e;
-      --ok: #10b981;
+      --bg: #f6f8fc;
+      --card: #ffffff;
+      --surface: #eef2f8;
+      --line: #d9e0ea;
+      --line-strong: #c3ccd9;
+      --text: #1d2a3e;
+      --muted: #5a6677;
+      --primary: #0b64dd;
+      --primary-hover: #0a55bc;
+      --tint: #e8f1ff;
+      --link: #0b64dd;
+      --ok: #00786b;
+      --mesh: #00786b;
+      --shadow: 0 1px 2px rgba(7, 27, 55, 0.06), 0 1px 1px rgba(7, 27, 55, 0.04);
+      --shadow-lg: 0 12px 32px rgba(7, 27, 55, 0.12), 0 2px 6px rgba(7, 27, 55, 0.06);
       --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1628;
+        --card: #111c2f;
+        --surface: #18253b;
+        --line: #26344b;
+        --line-strong: #34445e;
+        --text: #e3e8f2;
+        --muted: #98a2b3;
+        --primary: #2b6fe0;
+        --primary-hover: #3b7cec;
+        --tint: #16305a;
+        --link: #61a2ff;
+        --ok: #4ad4be;
+        --mesh: #54b399;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+        --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45);
+      }
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
     body {
       margin: 0;
-      background: var(--ink);
+      background: var(--bg);
       color: var(--text);
-      font: 16px/1.6 var(--sans);
+      font: 15px/1.6 var(--sans);
       -webkit-font-smoothing: antialiased;
     }
-    a { color: inherit; }
-    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 4px; }
+    code, pre { font-family: var(--mono); }
+    .wrap { max-width: 1160px; margin: 0 auto; padding: 0 24px; }
 
-    header.nav { border-bottom: 1px solid var(--line); }
-    header.nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
-    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; letter-spacing: -0.01em; font-size: 18px; }
-    .brand svg { width: 28px; height: 28px; }
-    nav.links { display: flex; gap: 22px; font-size: 14px; }
-    nav.links a { color: var(--muted); text-decoration: none; }
-    nav.links a:hover { color: var(--text); }
+    /* Header: a white bar across the full width, like the console. */
+    header {
+      position: sticky; top: 0; z-index: 10;
+      background: var(--card);
+      border-bottom: 1px solid var(--line);
+    }
+    header .wrap { display: flex; align-items: center; gap: 16px; height: 56px; }
+    .logo { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; font-size: 16px; }
+    .logo:hover { text-decoration: none; }
+    .logo img { width: 26px; height: 26px; }
+    header nav { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+    header nav a { color: var(--muted); font-size: 14px; font-weight: 500; padding: 6px 10px; border-radius: 4px; }
+    header nav a:hover { color: var(--text); background: var(--surface); text-decoration: none; }
 
-    .hero { padding-top: 88px; padding-bottom: 64px; }
-    .eyebrow { font: 500 13px/1 var(--mono); color: var(--ok); letter-spacing: 0.02em; }
-    h1 { font-size: clamp(36px, 6vw, 60px); line-height: 1.05; letter-spacing: -0.03em; margin: 18px 0 20px; max-width: 14ch; }
-    h1 em { font-style: normal; color: var(--accent); }
-    .lede { color: var(--muted); font-size: 19px; max-width: 58ch; margin: 0 0 32px; }
-    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 40px; }
-    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 15px; text-decoration: none; border: 1px solid var(--line); }
-    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--ink); }
-    .btn.primary:hover { filter: brightness(1.08); }
-    .btn:not(.primary):hover { background: var(--ink-3); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      height: 40px; padding: 0 16px; border-radius: 4px;
+      border: 1px solid var(--line-strong); background: var(--card); color: var(--text);
+      font: 500 14px var(--sans); cursor: pointer;
+    }
+    .btn:hover { background: var(--surface); text-decoration: none; }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn.primary:hover { background: var(--primary-hover); }
+    header nav a.btn { height: 34px; margin-left: 6px; color: var(--text); }
 
-    .term { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; max-width: 860px; }
-    .term-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--line); font: 12px var(--mono); color: var(--muted); }
-    .term pre { margin: 0; padding: 18px 16px; overflow-x: auto; font: 14px/1.6 var(--mono); }
-    .term .p { color: var(--ok); user-select: none; }
-    .copy { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; font: 12px var(--mono); padding: 4px 10px; cursor: pointer; }
-    .copy:hover { color: var(--text); }
+    /* Hero */
+    .hero { padding-top: 64px; padding-bottom: 48px; }
+    .hero-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 48px; align-items: center; }
+    h1 { font-size: 46px; line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 20px; }
+    .lede { font-size: 17px; color: var(--muted); margin: 0 0 28px; max-width: 34em; }
+    .cta { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .install { border: 1px solid var(--line); background: var(--card); border-radius: 6px; box-shadow: var(--shadow); }
+    .install-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 8px 8px 14px; border-bottom: 1px solid var(--line);
+      font-size: 13px; font-weight: 600;
+    }
+    .copy { height: 28px; padding: 0 10px; font-size: 13px; }
+    .install pre { margin: 0; padding: 14px; font-size: 13px; overflow-x: auto; white-space: pre; }
+    .shot { margin: 0; }
+    .shot img {
+      display: block; width: 100%; height: auto;
+      border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-lg);
+    }
+    .shot figcaption { font-size: 13px; color: var(--muted); margin-top: 10px; }
 
-    section { padding: 64px 0; border-top: 1px solid var(--line); }
-    h2 { font-size: 30px; letter-spacing: -0.02em; margin: 0 0 12px; }
-    .sub { color: var(--muted); margin: 0 0 36px; max-width: 62ch; }
+    /* Sections */
+    section { scroll-margin-top: 56px; padding: 56px 0; border-top: 1px solid var(--line); }
+    h2 { font-size: 28px; line-height: 1.25; letter-spacing: -0.01em; margin: 0 0 10px; }
+    .sub { color: var(--muted); max-width: 46em; margin: 0 0 32px; }
 
-    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-    .card { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; padding: 22px; }
-    .card h3 { margin: 0 0 8px; font-size: 17px; }
-    .card p { margin: 0; color: var(--muted); font-size: 15px; }
-    .card .tag { display: inline-block; font: 600 11px/1 var(--mono); color: var(--accent); margin-bottom: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+    .panel { background: var(--card); border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow); }
 
-    .flow { background: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; padding: 22px; overflow-x: auto; }
-    .flow pre { margin: 0; font: 13.5px/1.7 var(--mono); color: var(--muted); }
-    .flow b { color: var(--text); font-weight: 600; }
-    .flow i { color: var(--ok); font-style: normal; }
-    .flow u { color: var(--accent); text-decoration: none; }
-    .points { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 32px; margin: 28px 0 0; padding: 0; list-style: none; }
-    .points li { padding-left: 22px; position: relative; color: var(--muted); }
-    .points li::before { content: ""; position: absolute; left: 0; top: 0.6em; width: 8px; height: 8px; border-radius: 2px; background: var(--ok); }
-    .points strong { color: var(--text); }
+    /* Features: one panel holding a two-column description list. */
+    .features { display: grid; grid-template-columns: 1fr 1fr; margin: 0; }
+    .features div { padding: 20px 24px; border-top: 1px solid var(--line); }
+    .features div:nth-child(-n+2) { border-top: 0; }
+    .features div:nth-child(odd) { border-right: 1px solid var(--line); }
+    .features dt { font-weight: 600; margin-bottom: 4px; }
+    .features dd { margin: 0; color: var(--muted); font-size: 14px; }
 
-    table { width: 100%; border-collapse: collapse; font-size: 15px; }
-    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
-    th { color: var(--muted); font-weight: 500; font-size: 13px; }
-    td:first-child { white-space: nowrap; font-weight: 600; }
-    td { color: var(--muted); }
-    td.yes { color: var(--ok); }
+    /* Multi-node */
+    .split { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 40px; align-items: start; }
+    .diagram { padding: 20px; }
+    .diagram svg { display: block; width: 100%; height: auto; }
+    .diagram text { font: 13px var(--sans); fill: var(--text); }
+    .diagram .small { font-size: 11.5px; fill: var(--muted); }
+    .diagram .strong { font-weight: 600; }
+    .points { list-style: none; padding: 0; margin: 0; }
+    .points li { padding: 14px 0; border-top: 1px solid var(--line); }
+    .points li:first-child { border-top: 0; padding-top: 0; }
+    .points strong { display: block; }
+    .points span { color: var(--muted); font-size: 14px; }
 
-    footer { border-top: 1px solid var(--line); padding: 36px 0 56px; color: var(--muted); font-size: 14px; }
-    footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; justify-content: space-between; }
-    footer p { margin: 0; max-width: 62ch; }
-    footer a { color: var(--text); }
+    /* How to use */
+    .steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+    .steps li { counter-increment: step; position: relative; padding: 16px 20px 16px 64px; }
+    .steps li::before {
+      content: counter(step);
+      position: absolute; left: 20px; top: 16px;
+      width: 28px; height: 28px; border-radius: 50%;
+      background: var(--tint); color: var(--link);
+      display: grid; place-items: center; font-weight: 700; font-size: 13px;
+    }
+    .steps strong { display: block; }
+    .steps p { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+    .steps code { font-size: 12.5px; background: var(--surface); padding: 1px 5px; border-radius: 4px; color: var(--text); }
 
-    @media (max-width: 860px) {
-      .grid { grid-template-columns: 1fr 1fr; }
-      .points { grid-template-columns: 1fr; }
-      nav.links a.hide-sm { display: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 12px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+    thead th { border-top: 0; font-size: 13px; color: var(--muted); font-weight: 600; background: var(--surface); }
+    thead th:first-child { border-top-left-radius: 6px; }
+    thead th:last-child { border-top-right-radius: 6px; }
+    td.yes { color: var(--ok); font-weight: 500; }
+
+    footer { border-top: 1px solid var(--line); background: var(--card); padding: 28px 0; font-size: 13px; color: var(--muted); }
+    footer p { margin: 4px 0; }
+
+    @media (max-width: 900px) {
+      .hero-grid, .split { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+      h1 { font-size: 36px; }
+      .features { grid-template-columns: minmax(0, 1fr); }
+      .features div:nth-child(odd) { border-right: 0; }
+      .features div:nth-child(2) { border-top: 1px solid var(--line); }
     }
     @media (max-width: 560px) {
-      .grid { grid-template-columns: 1fr; }
-      .hero { padding-top: 56px; padding-bottom: 40px; }
-      td:first-child { white-space: normal; }
+      .wrap { padding: 0 16px; }
+      .hide-sm { display: none; }
+      .hero { padding-top: 40px; }
+      h1 { font-size: 32px; }
+      .steps li { padding-left: 56px; }
+      .steps li::before { left: 16px; }
     }
   </style>
 </head>
 <body>
-  <header class="nav">
+  <header>
     <div class="wrap">
-      <a class="brand" href="#">
-        <svg viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="22" fill="#ff552e"/><polyline points="28,28 52,50 28,72" fill="none" stroke="#0b0c14" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><line x1="58" y1="72" x2="68" y2="72" stroke="#0b0c14" stroke-width="11" stroke-linecap="round"/><circle cx="74" cy="28" r="9" fill="#10b981"/></svg>
+      <a class="logo" href="./" aria-label="GoPloy home">
+        <img src="icon.svg" alt="" width="26" height="26" />
         GoPloy
       </a>
-      <nav class="links">
+      <nav aria-label="Main">
         <a class="hide-sm" href="#features">Features</a>
         <a class="hide-sm" href="#multi-node">Multi-node</a>
+        <a class="hide-sm" href="#how-to-use">How to use</a>
         <a href="https://github.com/ptkrisnaanggara/GoPloy/tree/main/docs">Docs</a>
-        <a href="https://github.com/ptkrisnaanggara/GoPloy">GitHub</a>
+        <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy">GitHub</a>
       </nav>
     </div>
   </header>
 
   <main>
     <div class="wrap hero">
-      <div class="eyebrow">● self-hosted · Apache 2.0</div>
-      <h1>Ship to <em>every server</em> you own.</h1>
-      <p class="lede">Push to GitHub and GoPloy builds your Dockerfile, health-checks the release and routes your domain over HTTPS on your own VPSes. One service can run on several of them, with traffic balanced between nodes over an encrypted WireGuard mesh.</p>
-      <div class="cta">
-        <a class="btn primary" href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/docs/quickstart.mdx">Get started</a>
-        <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy/releases/latest">Latest release</a>
-        <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy">View on GitHub</a>
-      </div>
-      <div class="term">
-        <div class="term-head"><span>Install the master on a Linux server (x86_64 or arm64)</span><button class="copy" data-copy="install">copy</button></div>
-        <pre id="install"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash</pre>
+      <div class="hero-grid">
+        <div>
+          <h1>Ship to every server you own.</h1>
+          <p class="lede">Push to GitHub and GoPloy builds your Dockerfile, health-checks the release and routes your domain over HTTPS on your own VPSes. One service can run on several of them, with traffic balanced between the nodes over a WireGuard mesh.</p>
+          <div class="cta">
+            <a class="btn primary" href="#how-to-use">Get started</a>
+            <a class="btn" href="https://github.com/ptkrisnaanggara/GoPloy/releases/latest">Latest release</a>
+          </div>
+          <div class="install">
+            <div class="install-head">
+              <span>Install the master on Linux (x86_64 or arm64)</span>
+              <button class="btn copy" type="button" data-copy="install">Copy</button>
+            </div>
+            <pre id="install">curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash</pre>
+          </div>
+        </div>
+        <figure class="shot">
+          <img src="img/dashboard-light.png" width="1440" height="900" alt="The GoPloy dashboard: node and service counts, CPU and RAM load, a failed service called out, and each node's resources." />
+          <figcaption>The console, from a local instance with sample data.</figcaption>
+        </figure>
       </div>
     </div>
 
     <section id="features">
       <div class="wrap">
         <h2>Everything from push to HTTPS</h2>
-        <p class="sub">Docker and Traefik, not Kubernetes. A small Go agent on each server dials out to the master, so your nodes open no management ports.</p>
-        <div class="grid">
-          <div class="card"><span class="tag">Deploy</span><h3>Git, Dockerfile, image or Compose</h3><p>Deploy on push or tag from GitHub, build on the node, or pull pre-built images from private registries.</p></div>
-          <div class="card"><span class="tag">Release</span><h3>Health-checked switchover</h3><p>The new release takes traffic only once it is healthy. A failed release rolls back on its own.</p></div>
-          <div class="card"><span class="tag">Route</span><h3>Automatic HTTPS</h3><p>Traefik on every node, Let's Encrypt certificates, several domains and path routes per service.</p></div>
-          <div class="card"><span class="tag">Scale out</span><h3>One service, many nodes</h3><p>Pick the nodes a service runs on. Every node gets the same release, and traffic is balanced across all of them.</p></div>
-          <div class="card"><span class="tag">Secure</span><h3>No SSH, no open ports</h3><p>Agents connect out over gRPC with mutual TLS and can sit behind NAT or a strict firewall.</p></div>
-          <div class="card"><span class="tag">Operate</span><h3>Logs, metrics, terminal</h3><p>Live build and runtime logs, node and service metrics, OOM-kill alerts, cron jobs, roles, 2FA and an audit log.</p></div>
-        </div>
+        <p class="sub">Docker and Traefik, not Kubernetes. A small Go agent on each server dials out to the master, so your nodes open no management ports. State lives in one SQLite file on the master.</p>
+        <dl class="panel features">
+          <div><dt>Deploy from anywhere</dt><dd>Git repositories with a Dockerfile, Compose stacks or pre-built images, private registries included. Deploy on push or on a tag.</dd></div>
+          <div><dt>Releases that check themselves</dt><dd>The new release takes traffic only once it is healthy. A failed release rolls back on its own.</dd></div>
+          <div><dt>Automatic HTTPS</dt><dd>Traefik on every node, Let's Encrypt certificates, several domains and path routes per service.</dd></div>
+          <div><dt>One service, many nodes</dt><dd>Pick the nodes a service runs on. Every node gets the same release, and traffic is balanced across all of them.</dd></div>
+          <div><dt>No SSH, no open ports</dt><dd>Agents connect out over gRPC with mutual TLS and can sit behind NAT or a strict firewall.</dd></div>
+          <div><dt>Operate in one place</dt><dd>Live build and runtime logs, node and cluster metrics, OOM-kill alerts, cron jobs, a web terminal, roles, 2FA and an audit log.</dd></div>
+        </dl>
       </div>
     </section>
 
     <section id="multi-node">
       <div class="wrap">
         <h2>Load balancing across nodes</h2>
-        <p class="sub">The nodes of a service are joined by a WireGuard mesh. Traefik on each node sends part of the traffic to its own replicas and part to the other nodes, so a request that reaches any node can be answered by any node.</p>
-        <div class="flow"><pre><b>client</b> ──► <b>node-sg</b> Traefik :443 ──┬──► web replicas on node-sg
-                                   └──► <u>10.88.0.2:8088</u> ══ <i>WireGuard</i> ══► <b>node-fra</b> Traefik (mesh)
-                                                                     └──► web replicas on node-fra</pre></div>
-        <ul class="points">
-          <li><strong>Keys stay on the host.</strong> Each agent makes its own WireGuard key; only the public key goes to the master.</li>
-          <li><strong>No loops.</strong> Forwarded requests are answered by the receiving node's replicas only.</li>
-          <li><strong>Only live nodes get traffic.</strong> Offline nodes and nodes without a release are dropped within seconds.</li>
-          <li><strong>Health checks everywhere.</strong> Traefik stops sending traffic to a failing replica on any node.</li>
-        </ul>
+        <p class="sub">The nodes of a service are joined by a WireGuard mesh. Traefik on each node sends traffic to its own replicas and to the other nodes, so a request that reaches any node can be answered by any node.</p>
+        <div class="split">
+          <div class="panel diagram">
+            <svg viewBox="0 0 560 300" role="img" aria-labelledby="mesh-title">
+              <title id="mesh-title">A request reaches node A. Traefik on node A answers it with node A's replicas or forwards it over the WireGuard mesh to Traefik on node B, which answers with node B's replicas.</title>
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M0 0 L10 5 L0 10 z" fill="var(--muted)" />
+                </marker>
+                <marker id="arrow-mesh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0 0 L10 5 L0 10 z" fill="var(--mesh)" />
+                </marker>
+              </defs>
+              <rect x="6" y="62" width="110" height="44" rx="22" fill="var(--surface)" stroke="var(--line-strong)" />
+              <text x="61" y="89" text-anchor="middle">Request</text>
+              <line x1="116" y1="84" x2="182" y2="84" stroke="var(--muted)" marker-end="url(#arrow)" />
+
+              <rect x="170" y="14" width="380" height="118" rx="6" fill="var(--card)" stroke="var(--line-strong)" />
+              <text class="strong" x="534" y="36" text-anchor="end">Node A</text>
+              <rect x="186" y="54" width="150" height="60" rx="4" fill="var(--tint)" stroke="var(--primary)" />
+              <text x="261" y="80" text-anchor="middle">Traefik</text>
+              <text class="small" x="261" y="99" text-anchor="middle">:443 and mesh :8088</text>
+              <rect x="384" y="54" width="150" height="60" rx="4" fill="var(--surface)" stroke="var(--line-strong)" />
+              <text x="459" y="89" text-anchor="middle">web replicas</text>
+              <line x1="336" y1="84" x2="382" y2="84" stroke="var(--muted)" marker-end="url(#arrow)" />
+
+              <rect x="170" y="168" width="380" height="118" rx="6" fill="var(--card)" stroke="var(--line-strong)" />
+              <text class="strong" x="534" y="190" text-anchor="end">Node B</text>
+              <rect x="186" y="208" width="150" height="60" rx="4" fill="var(--tint)" stroke="var(--primary)" />
+              <text x="261" y="234" text-anchor="middle">Traefik</text>
+              <text class="small" x="261" y="253" text-anchor="middle">mesh :8088</text>
+              <rect x="384" y="208" width="150" height="60" rx="4" fill="var(--surface)" stroke="var(--line-strong)" />
+              <text x="459" y="243" text-anchor="middle">web replicas</text>
+              <line x1="336" y1="238" x2="382" y2="238" stroke="var(--muted)" marker-end="url(#arrow)" />
+
+              <line x1="226" y1="116" x2="226" y2="204" stroke="var(--mesh)" stroke-width="2.5" stroke-dasharray="6 4" marker-end="url(#arrow-mesh)" />
+              <text class="strong" x="240" y="144">WireGuard mesh</text>
+              <text class="small" x="240" y="160">10.88.0.0/16, UDP 51820</text>
+            </svg>
+          </div>
+          <ul class="points">
+            <li><strong>Keys stay on the host.</strong><span>Each agent makes its own WireGuard key; only the public key goes to the master.</span></li>
+            <li><strong>No loops.</strong><span>A forwarded request is answered by the receiving node's replicas only, so it crosses the mesh at most once.</span></li>
+            <li><strong>Only live nodes get traffic.</strong><span>Offline nodes and nodes that have not gone live with the release are dropped within seconds.</span></li>
+            <li><strong>Health checks on every node.</strong><span>Traefik stops sending traffic to a failing replica wherever it runs.</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="how-to-use">
+      <div class="wrap">
+        <h2>How to use</h2>
+        <p class="sub">From a fresh server to a service running on two nodes. The <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/docs/quickstart.mdx">quickstart</a> has the details.</p>
+        <div class="split">
+          <ol class="steps">
+            <li class="panel"><strong>Install the master</strong><p>Run the install command above as root. It asks for an admin email and password, then prints the console URL. Open ports <code>80</code>, <code>443</code>, <code>3000</code> and <code>50051</code>.</p></li>
+            <li class="panel"><strong>Sign in</strong><p>Open <code>http://&lt;server-ip&gt;:3000</code>. The master is already listed under Nodes, so you can deploy to it right away.</p></li>
+            <li class="panel"><strong>Connect more servers</strong><p>Nodes, then Connect Node, gives you a one-time command for the new server. Open UDP <code>51820</code> between nodes for the mesh.</p></li>
+            <li class="panel"><strong>Create a project and a service</strong><p>Pick a Git repository, a Compose stack or an image, set the container port and click Deploy Now.</p></li>
+            <li class="panel"><strong>Add a domain</strong><p>Point a DNS record at the node and add the domain under Service Settings. The certificate comes from Let's Encrypt.</p></li>
+            <li class="panel"><strong>Spread it out</strong><p>Under Service Settings, tick more nodes and deploy again. Every node runs the same release and shares the traffic.</p></li>
+          </ol>
+          <figure class="shot">
+            <img src="img/node-dark.png" width="1440" height="900" loading="lazy" alt="A node's detail page in dark mode with CPU, memory and network history." />
+            <figcaption>Every node reports CPU, memory, disk and network. The console has a light and a dark theme.</figcaption>
+          </figure>
+        </div>
       </div>
     </section>
 
@@ -178,14 +324,16 @@
       <div class="wrap">
         <h2>Honest scope</h2>
         <p class="sub">GoPloy is early (pre-1.0) and built for teams that want their own servers without running Kubernetes. Read the <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/docs/limitations.mdx">limitations</a> before you commit.</p>
-        <table>
-          <thead><tr><th>Workload</th><th>Fit</th></tr></thead>
-          <tbody>
-            <tr><td>Web apps and APIs on a few to a few dozen VPSes</td><td class="yes">A good fit, on one node or spread over several</td></tr>
-            <tr><td>Databases, Compose stacks, services with volumes</td><td>Supported on one node; their data lives on one disk</td></tr>
-            <tr><td>Thousands of servers, multi-region active-active masters</td><td>Not a fit; use Kubernetes or Nomad</td></tr>
-          </tbody>
-        </table>
+        <div class="panel">
+          <table>
+            <thead><tr><th scope="col">Workload</th><th scope="col">Fit</th></tr></thead>
+            <tbody>
+              <tr><td>Web apps and APIs on a few to a few dozen VPSes</td><td class="yes">A good fit, on one node or spread over several</td></tr>
+              <tr><td>Databases, Compose stacks, services with volumes</td><td>Supported on one node; their data lives on one disk</td></tr>
+              <tr><td>Thousands of servers, multi-region active-active masters</td><td>Not a fit; use Kubernetes or Nomad</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
   </main>
@@ -193,17 +341,17 @@
   <footer>
     <div class="wrap">
       <p>GoPloy is developed from <a href="https://github.com/gettako/tako">Tako</a>. It started from Tako 0.5.0 and is a separate project, not affiliated with or endorsed by Tako. Licensed under <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/LICENSE">Apache 2.0</a>; see <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/NOTICE">NOTICE</a>.</p>
-      <p><a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/SECURITY.md">Security</a></p>
+      <p><a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/ptkrisnaanggara/GoPloy/blob/main/SECURITY.md">Security</a> · <a href="https://github.com/ptkrisnaanggara/GoPloy">GitHub</a></p>
     </div>
   </footer>
 
   <script>
     document.querySelectorAll("[data-copy]").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        var text = document.getElementById(btn.dataset.copy).innerText.replace(/^\$\s*/, "");
+        var text = document.getElementById(btn.dataset.copy).innerText.trim();
         navigator.clipboard.writeText(text).then(function () {
-          btn.textContent = "copied";
-          setTimeout(function () { btn.textContent = "copy"; }, 1500);
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = "Copy"; }, 1500);
         });
       });
     });

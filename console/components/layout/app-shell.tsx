@@ -66,8 +66,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
-      <AppSidebar isCollapsed={isCollapsed} navBadges={navBadges} />
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      <AppHeader
+        breadcrumbs={breadcrumbs}
+        isCollapsed={isCollapsed}
+        onToggleSidebar={() => setIsCollapsed((prev) => !prev)}
+      />
 
       <MobileNavigation
         open={mobileMenuOpen}
@@ -75,32 +79,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         navBadges={navBadges}
       />
 
-      {/* Main Content Area */}
-      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-        <AppHeader
-          breadcrumbs={breadcrumbs}
-          isCollapsed={isCollapsed}
-          onToggleSidebar={() => setIsCollapsed((prev) => !prev)}
-        />
+      <div className="flex min-h-0 flex-1">
+        <AppSidebar isCollapsed={isCollapsed} navBadges={navBadges} />
 
-        {/* Page Content: Scrollable independent area with stable scrollbar gutter and smooth page transition */}
-        <main className="flex-1 [scrollbar-gutter:stable] overflow-y-auto p-4 pb-28 sm:p-6 lg:px-8 lg:py-6">
-          <motion.div
-            key={pathname}
-            initial={{ opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-            className="w-full"
-          >
-            {children}
-          </motion.div>
-        </main>
+        <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          <main className="flex-1 [scrollbar-gutter:stable] overflow-y-auto p-4 pb-28 sm:p-6 lg:px-8 lg:py-6">
+            <motion.div
+              key={pathname}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+              className="mx-auto w-full max-w-[1600px]"
+            >
+              {children}
+            </motion.div>
+          </main>
 
-        <MobileBottomBar onOpenMore={() => setMobileMenuOpen(true)} />
-
-        {/* Global ⌘K command palette */}
-        <GlobalCommandPalette />
+          <MobileBottomBar onOpenMore={() => setMobileMenuOpen(true)} />
+        </div>
       </div>
+
+      <GlobalCommandPalette />
     </div>
   )
 }

@@ -77,7 +77,7 @@ export const navigationGroups: NavigationGroup[] = [
     title: "System",
     items: [
       {
-        name: "Logs",
+        name: "Audit log",
         href: "/audit-logs",
         icon: ScrollText,
         commandLabel: "Audit Logs",

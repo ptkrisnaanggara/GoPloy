@@ -93,11 +93,11 @@ export function PageHeader({
   secondary = [],
 }: PageHeaderProps) {
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-3 border-b border-border pb-5 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0 space-y-1">
         <div className="flex items-center justify-between gap-3 sm:justify-start">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="text-xl leading-7 font-bold text-foreground">
+            <h1 className="text-2xl leading-8 font-bold text-foreground">
               {title}
             </h1>
             {status && (
@@ -105,7 +105,7 @@ export function PageHeader({
                 <span title={status.label} className="shrink-0 sm:hidden">
                   <span
                     className={cn(
-                      "block size-2.5",
+                      "block size-2.5 rounded-full",
                       status.dotClass
                     )}
                   />
@@ -113,12 +113,12 @@ export function PageHeader({
                 </span>
                 <div
                   className={cn(
-                    "hidden items-center gap-1.5 border px-2.5 py-0.5 font-mono text-xs font-medium tracking-wide sm:inline-flex",
+                    "hidden items-center gap-1.5 rounded-sm border px-2 py-0.5 text-xs font-semibold sm:inline-flex",
                     status.badgeClass
                   )}
                 >
                   <span
-                    className={cn("size-1.5", status.dotClass)}
+                    className={cn("size-1.5 rounded-full", status.dotClass)}
                   />
                   <span>{status.label}</span>
                 </div>
@@ -170,7 +170,7 @@ export function PageHeader({
         </div>
 
         {description && (
-          <p className="hidden text-xs text-muted-foreground sm:block">
+          <p className="hidden text-[13px] text-muted-foreground sm:block">
             {description}
           </p>
         )}

@@ -267,7 +267,7 @@ export function ClusterCharts({
                   coords: cpuCoords,
                   line: cpuLine,
                   area: cpuArea,
-                  color: "var(--color-foreground)",
+                  color: "var(--color-chart-2)",
                   gradientId: "cpuGradient",
                 },
               ]}
@@ -319,7 +319,7 @@ export function ClusterCharts({
                   coords: ramCoords,
                   line: ramLine,
                   area: ramArea,
-                  color: "var(--color-foreground)",
+                  color: "var(--color-chart-2)",
                   gradientId: "ramGradient",
                 },
               ]}
@@ -359,10 +359,10 @@ export function ClusterCharts({
               </div>
               <div className="flex items-center gap-2 font-mono text-xs">
                 <span className="flex items-center gap-1 text-sky-400">
-                  <span className="size-2 bg-sky-400" /> RX
+                  <span className="size-2 bg-chart-2" /> RX
                 </span>
                 <span className="flex items-center gap-1 text-purple-400">
-                  <span className="size-2 bg-purple-400" /> TX
+                  <span className="size-2 bg-chart-1" /> TX
                 </span>
               </div>
             </div>
@@ -385,7 +385,7 @@ export function ClusterCharts({
                   coords: rxCoords,
                   line: rxLine,
                   area: rxArea,
-                  color: "var(--color-foreground)",
+                  color: "var(--color-chart-2)",
                   gradientId: "rxGradient",
                   gradientOpacity: 0.25,
                 },
@@ -393,7 +393,7 @@ export function ClusterCharts({
                   id: "tx",
                   coords: txCoords,
                   line: txLine,
-                  color: "var(--color-muted-foreground)",
+                  color: "var(--color-chart-1)",
                 },
               ]}
             />
@@ -448,7 +448,7 @@ export function ClusterCharts({
                   coords: diskCoords,
                   line: diskLine,
                   area: diskArea,
-                  color: "var(--color-muted-foreground)",
+                  color: "var(--color-chart-1)",
                   gradientId: "diskGradient",
                   gradientOpacity: 0.3,
                 },

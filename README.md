@@ -57,12 +57,12 @@ curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install
 The installer sets up Docker, Traefik, the master and the console, then
 prints the console URL and your first-login credentials.
 
-Add an agent node from **Nodes → Add Node** in the console, or run the command it
+Add an agent node from **Nodes → Connect Node** in the console, or run the command it
 gives you:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash -s -- --agent \
-  --token <TOKEN> --master <MASTER_IP>:50051
+  --token <TOKEN> --ca-fingerprint <SHA256> --master <MASTER_IP>:50051
 ```
 
 The [quickstart](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/quickstart.mdx) walks through the first
@@ -81,22 +81,161 @@ deployment.
 | **Teams** | Roles, invite links, passkeys, 2FA, audit log, deployment alerts to Discord, Slack and Telegram |
 | **Updates** | Rolling update from the console, one node at a time, with checks and rollback |
 
+## Screenshots
+
+Taken from a local GoPloy instance with sample data (four nodes, three projects).
+
+<p align="center">
+  <img src="docs/images/console-dashboard-light.png" alt="Dashboard: node, service and load summary with a failed service called out" width="100%" />
+</p>
+
+| | |
+| :---: | :---: |
+| <img src="docs/images/console-nodes-light.png" alt="Nodes list with CPU, RAM and disk per node" /> | <img src="docs/images/console-node-dark.png" alt="Node detail in dark mode with CPU and memory history" /> |
+| Nodes | Node detail (dark) |
+| <img src="docs/images/console-project-light.png" alt="Project with its services and their status" /> | <img src="docs/images/console-deployments-light.png" alt="Deployment queue and release history" /> |
+| Project | Deployments |
+| <img src="docs/images/console-monitor-dark.png" alt="Cluster monitor in dark mode" /> | |
+| Cluster monitor (dark) | |
+
 ## How it works
+
+The master runs the console, the API and the orchestrator, with all state in one SQLite file.
+Every other server runs only the agent. The agent dials out to the master, so nodes need no
+inbound management port. Each node has its own Traefik, and nodes that run the same service
+forward requests to each other over a WireGuard mesh.
 
 ```mermaid
 flowchart LR
-    Operator["Operator"] -->|HTTPS| Master
-    subgraph Master["Master node"]
-        Console["Console"] --> Server["Server + SQLite"]
+    user(["Visitors"]) --> dns{{"DNS or load balancer"}}
+
+    subgraph nodes["Your servers"]
+        direction TB
+        subgraph n1["Node A"]
+            direction LR
+            t1["Traefik<br/>:80 · :443"] --> c1["app replicas"]
+            a1["GoPloy agent"]
+        end
+        subgraph n2["Node B"]
+            direction LR
+            t2["Traefik<br/>:80 · :443"] --> c2["app replicas"]
+            a2["GoPloy agent"]
+        end
+        t1 <-. "WireGuard mesh<br/>UDP 51820" .-> t2
     end
-    Server <-->|"gRPC (mTLS), dialed out by the agent"| A1["Agent"]
-    Server <-->|"gRPC (mTLS)"| A2["Agent"]
-    A1 --> D1["Docker + Traefik"]
-    A2 --> D2["Docker + Traefik"]
+
+    subgraph master["Master node"]
+        direction TB
+        console["Console :3000"] --> server["Server<br/>API · orchestrator"] --> db[("SQLite")]
+    end
+
+    op(["Operator"]) -- "HTTPS" --> console
+    dns --> t1
+    dns --> t2
+    a1 -- "gRPC + mTLS<br/>dialed out" --> server
+    a2 -- "gRPC + mTLS" --> server
+
+    classDef ctl fill:#e8f1ff,stroke:#0b64dd,color:#1d2a3e
+    classDef box fill:#ffffff,stroke:#c3ccd9,color:#1d2a3e
+    classDef ext fill:#eef2f8,stroke:#98a2b3,color:#1d2a3e
+    class console,server,db ctl
+    class a1,t1,c1,a2,t2,c2 box
+    class user,op,dns ext
+    style nodes fill:#f6f8fc,stroke:#d9e0ea
+    style master fill:#f6f8fc,stroke:#0b64dd
+    style n1 fill:#ffffff,stroke:#c3ccd9
+    style n2 fill:#ffffff,stroke:#c3ccd9
+```
+
+A deploy, step by step:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Op as Operator
+    participant M as Master
+    participant A as Agent (each node)
+    participant D as Docker
+    participant T as Traefik
+
+    Op->>M: Deploy (button, git push or tag)
+    M->>A: Deploy command over the agent's gRPC stream
+    A->>D: Clone and build, or pull the image
+    A->>D: Start the new containers next to the old ones
+    A->>A: Health check the new replicas
+    alt every node healthy
+        A->>T: Switch routes to the new release
+        A->>M: Live
+        M->>A: Mesh peers and routes for the other nodes
+        A->>D: Stop the old containers
+    else a node fails
+        A->>M: Failed
+        M->>A: Roll back on every node
+    end
 ```
 
 The [architecture guide](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/architecture.mdx) covers
-the master, routing and agent security in detail.
+the master, routing and agent security in detail, and
+[Running a service on several nodes](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/guides/multi-node.mdx)
+covers the mesh.
+
+## How to use
+
+### 1. Install the master
+
+On a Linux server (x86_64 or arm64) with root access:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash
+```
+
+The installer asks for an admin email and password, then prints the console URL. Open ports
+`80` and `443` for traffic, `3000` for the console and `50051` for agents.
+
+### 2. Sign in
+
+Open `http://<SERVER_IP>:3000` and sign in. The master is already listed under **Nodes** as
+the first node, so you can deploy to it right away.
+
+### 3. Add more servers (optional)
+
+Go to **Nodes → Connect Node** and run the command it shows on the new server:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash -s -- --agent \
+  --token <TOKEN> --ca-fingerprint <SHA256> --master <MASTER_IP>:50051
+```
+
+The token works once and expires after an hour. The node shows as **Online** within a few
+seconds. Between nodes, open **UDP 51820** for the WireGuard mesh.
+
+### 4. Create a project and a service
+
+1. **Projects → New Project**, give it a name and an environment.
+2. **New Service**, then pick a source: a Git repository with a Dockerfile, a Compose stack,
+   or an image such as `nginx:alpine`.
+3. Set the container port and the node to run on.
+4. Click **Deploy Now**. Build and runtime logs stream in the **Deployments** tab. The new
+   release gets traffic only after its health check passes; otherwise GoPloy rolls back.
+
+### 5. Add a domain
+
+Point a DNS `A` record at the node, then add the domain under
+**Service Settings → Domains & routing**. Traefik gets a Let's Encrypt certificate on its own.
+
+### 6. Run the service on several nodes
+
+Under **Service Settings → Nodes**, tick the extra nodes and deploy again. Every node runs the
+same release, and any node that receives a request can hand it to the others over the mesh.
+Point the domain at one node or at all of them (DNS round-robin or a load balancer).
+Databases, Compose stacks and services with volumes stay on one node.
+
+### 7. Operate
+
+- **Dashboard** and **Monitoring** show load per node and for the whole cluster.
+- **Deployments** lists the queue and release history; **Inspect** opens the logs of a release.
+- **Audit log** records who changed what. **Settings** holds users, notifications and S3 backups.
+- Press **⌘K** (or **Ctrl K**) anywhere to jump to a project, service or node.
 
 ## Repository
 

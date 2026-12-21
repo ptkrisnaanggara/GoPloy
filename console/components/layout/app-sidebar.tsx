@@ -3,12 +3,8 @@
 import Link from "next/link"
 import { usePathname } from "next/navigation"
 import { BookOpen, ExternalLink } from "lucide-react"
-import { motion } from "motion/react"
 
 import { sidebarNavigationGroups } from "@/config/navigation"
-import { siteConfig } from "@/config/site"
-import { GoPloyLockup } from "@/components/ui/goploy-lockup"
-import { GoPloyLogo } from "@/components/ui/goploy-logo"
 import { isNavigationItemActive } from "@/lib/navigation"
 import { cn } from "@/lib/utils"
 
@@ -17,125 +13,99 @@ interface AppSidebarProps {
   navBadges: Record<string, string | undefined>
 }
 
+/**
+ * Grouped console navigation under the global header. The current page is
+ * marked by a filled row, bold text and the blue icon, so it stays visible
+ * when the rail is collapsed to icons.
+ */
 export function AppSidebar({ isCollapsed, navBadges }: AppSidebarProps) {
   const pathname = usePathname()
 
   return (
     <aside
+      id="console-navigation"
+      aria-label="Console navigation"
       className={cn(
         "hidden h-full shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-180 ease-in-out select-none lg:flex",
-        isCollapsed ? "w-[68px]" : "w-64"
+        isCollapsed ? "w-14" : "w-60"
       )}
     >
-      {/* Brand Header: Exactly h-14 to seamlessly align with the top header border */}
-      <div
-        className={cn(
-          "flex h-14 shrink-0 items-center border-b border-border px-4",
-          isCollapsed && "justify-center px-2"
-        )}
-      >
-        <Link
-          href="/dashboard"
-          className="flex items-center gap-2.5 overflow-hidden font-semibold tracking-tight transition-opacity hover:opacity-85"
-          title={isCollapsed ? siteConfig.name : undefined}
-        >
-          {isCollapsed ? (
-            <GoPloyLogo className="size-7 shrink-0" title={siteConfig.name} />
-          ) : (
-            <GoPloyLockup height={26} />
-          )}
-        </Link>
-      </div>
-
-      {/* Navigation Links: Independent Vertical Scroll */}
-      <nav className="flex-1 space-y-4 overflow-y-auto p-2.5">
+      <nav className="flex-1 overflow-y-auto px-2 py-3">
         {sidebarNavigationGroups.map((group, groupIdx) => (
-          <div key={group.title} className="space-y-1">
-            {!isCollapsed ? (
-              <div className="tk-label px-2.5 pb-1 text-muted-foreground">
+          <div
+            key={group.title}
+            className={cn(groupIdx > 0 && "mt-4 border-t border-border pt-3")}
+          >
+            {!isCollapsed && (
+              <div className="tk-label px-2.5 pb-1.5 text-foreground">
                 {group.title}
               </div>
-            ) : groupIdx > 0 ? (
-              <div className="mx-1 my-2 border-t border-border/40" />
-            ) : null}
+            )}
 
-            {group.items.map((item) => {
-              const active = isNavigationItemActive(pathname, item.href)
-              const badge = navBadges[item.href]
-              const Icon = item.icon
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  title={isCollapsed ? item.name : undefined}
-                  className={cn(
-                    "relative flex items-center text-[13px] font-medium transition-colors duration-120",
-                    isCollapsed
-                      ? "justify-center p-2.5"
-                      : "justify-between px-3 py-2",
-                    active
-                      ? "font-semibold text-foreground"
-                      : "text-muted-foreground hover:bg-muted/80 hover:text-foreground"
-                  )}
-                >
-                  {active && (
-                    <motion.div
-                      layoutId="sidebar-active-indicator"
-                      className="absolute inset-0 border-l-2 border-primary bg-[var(--tk-goploy-tint)]"
-                      transition={{
-                        duration: 0.18, ease: [0.2, 0, 0, 1],
-                      }}
-                    />
-                  )}
-                  <div
-                    className={cn(
-                      "relative z-10 flex items-center gap-2.5",
-                      isCollapsed && "justify-center"
-                    )}
-                  >
-                    <Icon className="size-4 shrink-0" />
-                    {!isCollapsed && <span>{item.name}</span>}
-                  </div>
-                  {!isCollapsed && badge && (
-                    <span
+            <ul className="space-y-0.5">
+              {group.items.map((item) => {
+                const active = isNavigationItemActive(pathname, item.href)
+                const badge = navBadges[item.href]
+                const Icon = item.icon
+                return (
+                  <li key={item.href}>
+                    <Link
+                      href={item.href}
+                      aria-current={active ? "page" : undefined}
+                      aria-label={isCollapsed ? item.name : undefined}
+                      title={isCollapsed ? item.name : undefined}
                       className={cn(
-                        "relative z-10 px-1.5 py-0.5 font-mono text-xs",
+                        "flex h-9 items-center gap-2.5 rounded-sm text-[13.5px] transition-colors duration-120",
+                        isCollapsed ? "justify-center" : "px-2.5",
                         active
-                          ? "bg-background text-foreground"
-                          : "bg-muted text-muted-foreground"
+                          ? "bg-[var(--tk-goploy-tint)] font-semibold text-foreground"
+                          : "text-foreground/85 hover:bg-muted hover:text-foreground"
                       )}
                     >
-                      {badge}
-                    </span>
-                  )}
-                  {isCollapsed && badge && (
-                    <span className="sr-only">({badge})</span>
-                  )}
-                </Link>
-              )
-            })}
+                      <Icon
+                        className={cn(
+                          "size-4 shrink-0",
+                          active ? "text-[var(--tk-link)]" : "text-muted-foreground"
+                        )}
+                      />
+                      {!isCollapsed && (
+                        <span className="min-w-0 flex-1 truncate">{item.name}</span>
+                      )}
+                      {!isCollapsed && badge && (
+                        <span className="rounded-full bg-[var(--tk-surface)] px-2 text-xs leading-5 font-medium text-muted-foreground tabular-nums">
+                          {badge}
+                        </span>
+                      )}
+                      {isCollapsed && badge && (
+                        <span className="sr-only">({badge})</span>
+                      )}
+                    </Link>
+                  </li>
+                )
+              })}
+            </ul>
           </div>
         ))}
       </nav>
 
-      {/* Documentation External Navigation */}
       <div className="shrink-0 border-t border-border p-2">
         <a
           href="https://github.com/ptkrisnaanggara/goploy/tree/main/docs"
           target="_blank"
           rel="noopener noreferrer"
-          title={isCollapsed ? "Documentation (docs.goploy.local)" : undefined}
+          aria-label={isCollapsed ? "Documentation (opens in a new tab)" : undefined}
+          title={isCollapsed ? "Documentation" : undefined}
           className={cn(
-            "flex items-center text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-            isCollapsed ? "justify-center p-2.5" : "justify-between px-3 py-2"
+            "flex h-9 items-center gap-2.5 rounded-sm text-[13px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+            isCollapsed ? "justify-center" : "px-2.5"
           )}
         >
-          <div className="flex items-center gap-2.5">
-            <BookOpen className="size-4 shrink-0" />
-            {!isCollapsed && <span>Documentation</span>}
-          </div>
+          <BookOpen className="size-4 shrink-0" />
           {!isCollapsed && (
-            <ExternalLink className="size-3 text-muted-foreground/60" />
+            <>
+              <span className="flex-1">Documentation</span>
+              <ExternalLink className="size-3 text-muted-foreground/70" />
+            </>
           )}
         </a>
       </div>
