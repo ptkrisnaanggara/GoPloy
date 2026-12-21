@@ -62,8 +62,11 @@ func (q *Queries) ListClusterMetrics(ctx context.Context, dollar_1 sql.NullStrin
 	items := []ListClusterMetricsRow{}
 	for rows.Next() {
 		var i ListClusterMetricsRow
+		// MIN(recorded_at) has no declared column type, so the driver hands
+		// back text instead of a time; scan it as text and parse it here.
+		var recordedAt string
 		if err := rows.Scan(
-			&i.RecordedAt,
+			&recordedAt,
 			&i.AvgCpuPercent,
 			&i.TotalMemoryUsedMb,
 			&i.TotalMemoryTotalMb,
@@ -74,6 +77,11 @@ func (q *Queries) ListClusterMetrics(ctx context.Context, dollar_1 sql.NullStrin
 		); err != nil {
 			return nil, err
 		}
+		t, err := parseSQLiteTime(recordedAt)
+		if err != nil {
+			return nil, err
+		}
+		i.RecordedAt = t
 		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
