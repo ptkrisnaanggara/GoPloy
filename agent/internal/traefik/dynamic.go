@@ -38,6 +38,12 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 		configName = SanitizeName(cfg.ConfigName)
 	}
 
+	// Every router of a service on several nodes tags its requests for the mesh entry point of
+	// the node they may be forwarded to.
+	if cfg.MeshRouting {
+		cfg.Middlewares = append([]string{meshTagMiddleware(configName)}, cfg.Middlewares...)
+	}
+
 	certResolver := cfg.CertResolver
 	if certResolver == "" {
 		certResolver = "letsencrypt"
@@ -166,9 +172,25 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 		}
 	}
 
+	// Traffic another node forwards over the mesh goes to this node's containers only, never back
+	// out to another node, so a request crosses the mesh at most once. The forwarding node tags
+	// the request with the service, because each node answers on its own sslip.io name and a host
+	// rule would not match the other nodes' names.
+	remoteServers := cleanServers(cfg.RemoteServers)
+	if cfg.MeshRouting {
+		b.WriteString(fmt.Sprintf("    %s-mesh:\n", configName))
+		b.WriteString(fmt.Sprintf("      rule: \"Header(`%s`, `%s`)\"\n", MeshServiceHeader, meshServiceName(cfg)))
+		b.WriteString("      entryPoints:\n        - " + MeshEntryPoint + "\n")
+		b.WriteString(fmt.Sprintf("      priority: %d\n", DefaultPriority))
+		b.WriteString(fmt.Sprintf("      service: %s-local\n", configName))
+	}
+
 	// Middleware definitions (must be after all routers)
-	if needsRedirect || pathMiddlewares.Len() > 0 {
+	if needsRedirect || pathMiddlewares.Len() > 0 || cfg.MeshRouting {
 		b.WriteString("  middlewares:\n")
+		if cfg.MeshRouting {
+			b.WriteString(fmt.Sprintf("    %s:\n      headers:\n        customRequestHeaders:\n          %s: \"%s\"\n", meshTagMiddleware(configName), MeshServiceHeader, meshServiceName(cfg)))
+		}
 		if needsRedirect {
 			b.WriteString(fmt.Sprintf("    %s-redirect-ssl:\n", configName))
 			b.WriteString("      redirectScheme:\n        scheme: https\n        permanent: true\n")
@@ -178,8 +200,39 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 
 	// Service backend — MUST use the actual Docker container hostname
 	b.WriteString("  services:\n")
-	b.WriteString(fmt.Sprintf("    %s:\n", configName))
-	b.WriteString("      loadBalancer:\n")
+	writeService := func(name string, remote []string) {
+		b.WriteString(fmt.Sprintf("    %s:\n", name))
+		b.WriteString("      loadBalancer:\n")
+		writeLoadBalancer(&b, cfg, containerHost, remote)
+	}
+	writeService(configName, remoteServers)
+	if cfg.MeshRouting {
+		writeService(configName+"-local", nil)
+	}
+
+	filePath := filepath.Join(dir, fmt.Sprintf("%s.yml", configName))
+	return os.WriteFile(filePath, []byte(b.String()), 0644)
+}
+
+// meshTagMiddleware names the middleware that sets MeshServiceHeader on a service's requests.
+func meshTagMiddleware(configName string) string {
+	return configName + "-mesh-tag"
+}
+
+// cleanServers trims the server URLs and drops empty ones.
+func cleanServers(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// writeLoadBalancer writes the body of a loadBalancer: the health check and the servers, which
+// are the local containers followed by the remote servers.
+func writeLoadBalancer(b *strings.Builder, cfg RouteConfig, containerHost string, remote []string) {
 	if cfg.MaintenanceMode {
 		// Empty backend servers cause Traefik v3 to return 503 Service Unavailable immediately
 		// without forwarding traffic to the application container.
@@ -199,6 +252,11 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 			b.WriteString(fmt.Sprintf("          path: \"%s\"\n", cfg.HealthCheckPath))
 			b.WriteString(fmt.Sprintf("          interval: \"%ds\"\n", interval))
 			b.WriteString(fmt.Sprintf("          timeout: \"%ds\"\n", timeout))
+			// A remote node's mesh entry point picks the service by this header.
+			if cfg.MeshRouting {
+				b.WriteString("          headers:\n")
+				b.WriteString(fmt.Sprintf("            %s: \"%s\"\n", MeshServiceHeader, meshServiceName(cfg)))
+			}
 		}
 		b.WriteString("        servers:\n")
 		var serverHosts []string
@@ -213,10 +271,22 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 		for _, h := range serverHosts {
 			b.WriteString(fmt.Sprintf("          - url: \"http://%s:%d\"\n", h, cfg.TargetPort))
 		}
+		for _, u := range remote {
+			b.WriteString(fmt.Sprintf("          - url: \"%s\"\n", u))
+		}
 	}
+}
 
-	filePath := filepath.Join(dir, fmt.Sprintf("%s.yml", configName))
-	return os.WriteFile(filePath, []byte(b.String()), 0644)
+// meshServiceName is the value of MeshServiceHeader for a service: its config name, which is the
+// same on every node.
+func meshServiceName(cfg RouteConfig) string {
+	if cfg.ConfigName != "" {
+		return SanitizeName(cfg.ConfigName)
+	}
+	if name := SanitizeName(cfg.ServiceName); name != "" {
+		return name
+	}
+	return "app"
 }
 
 // RemoveDynamicConfig deletes a service's dynamic YAML routing file.

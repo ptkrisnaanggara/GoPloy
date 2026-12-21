@@ -13,7 +13,7 @@ import (
 // matches, the protocol changed: raise Protocol in api/proto/version if the change is not
 // compatible both ways, then record the new digest here. The nightly to stable switch gate
 // compares those numbers, so an unbumped breaking change would let a downgrade through.
-const protoHash = "19f10ce012fb939628ef63ac85d64b9487a4349cf1fb749f437142e56ab58d78"
+const protoHash = "2d03d88552534efa77e8f7da96d543338f645e9b50a7ccf5a6ef7047973ccf10"
 
 func TestProtocolVersionMatchesTheProtoFiles(t *testing.T) {
 	files, err := filepath.Glob("../../../api/proto/goploy/v1/*.proto")

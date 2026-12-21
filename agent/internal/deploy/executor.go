@@ -556,6 +556,8 @@ func (e *Executor) ExecuteDeployWithCallback(
 				EnableTLS:       hasCustomDomain,
 				Network:         "goploy-network",
 				MaintenanceMode: req.GetEnvVars()["GOPLOY_MAINTENANCE_MODE"] == "true",
+				MeshRouting:     req.GetEnvVars()["_GOPLOY_MESH_ROUTING"] == "true",
+				RemoteServers:   splitMeshServers(req.GetEnvVars()["_GOPLOY_MESH_SERVERS"]),
 			}
 			_ = traefik.WriteDynamicConfig(dynamicDir, canonicalCfg)
 			sendLog("Deploy", fmt.Sprintf("Canonical domain routing updated to %s", strings.Join(replicaNames, ", ")), false)
@@ -894,4 +896,15 @@ func dropConflictingBinding(bindings nat.PortMap, errMsg string) (nat.PortMap, [
 		}
 	}
 	return nat.PortMap{}, dropped
+}
+
+// splitMeshServers reads the comma-separated backend URLs of a service's other nodes.
+func splitMeshServers(raw string) []string {
+	var out []string
+	for _, u := range strings.Split(raw, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
 }

@@ -303,9 +303,19 @@ func (o *Orchestrator) Heartbeat(ctx context.Context, req *goployv1.HeartbeatReq
 		},
 	})
 
+	mesh, err := o.updateNodeMesh(ctx, nodeID, req.GetMeshPublicKey(), req.GetMeshListenPort())
+	if err != nil {
+		log.Printf("[mesh] node %s: %v", nodeID, err)
+	}
+	// A node coming back is a backend again for the services it shares with other nodes.
+	if node.Status == "offline" {
+		go o.ResyncMeshRoutes(context.WithoutCancel(ctx), nodeID)
+	}
+
 	return &goployv1.HeartbeatResponse{
 		Acknowledged: true,
 		Timestamp:    time.Now().Unix(),
+		Mesh:         mesh,
 	}, nil
 }
 
@@ -364,6 +374,8 @@ func (o *Orchestrator) StartLivenessWatcher(ctx context.Context, interval time.D
 				for _, node := range timedOutNodes {
 					o.UnregisterAgentSession(node.ID)
 					log.Printf("[orchestrator] node %s (%s) marked offline due to inactivity (>%ds)", node.ID, node.Name, timeoutSec)
+					// The other nodes of its services stop sending it traffic.
+					go o.ResyncMeshRoutes(context.WithoutCancel(ctx), node.ID)
 					o.bus.Publish(events.Event{
 						Type: events.EventNodeStatusChanged,
 						Payload: map[string]any{

@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.20 AS runner
 
-RUN apk add --no-cache ca-certificates tzdata curl docker-cli docker-cli-compose git
+RUN apk add --no-cache ca-certificates tzdata curl docker-cli docker-cli-compose git iproute2 wireguard-tools
 
 WORKDIR /app
 COPY --from=builder /bin/goploy-agent /app/goploy-agent

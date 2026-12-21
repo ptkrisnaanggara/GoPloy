@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ptkrisnaanggara/goploy/agent/internal/daemon"
+	"github.com/ptkrisnaanggara/goploy/agent/internal/mesh"
 )
 
 // getEnv retrieves an environment variable with a default fallback.
@@ -139,6 +141,8 @@ func main() {
 	caFingerprint := flag.String("ca-fingerprint", getEnv("GOPLOY_CA_FINGERPRINT", ""), "SHA-256 fingerprint of the master CA (from the console install command)")
 	bootstrapDir := flag.String("bootstrap-dir", getEnv("GOPLOY_BOOTSTRAP_DIR", ""), "Directory with ca.crt and enroll-token shared by a co-located master")
 	heartbeatInterval := flag.Duration("interval", metricsInterval(), "Heartbeat and metrics interval")
+	meshDisabled := flag.Bool("mesh-disabled", getEnv("GOPLOY_MESH_DISABLED", "") == "true", "Keep this node out of the WireGuard mesh between nodes")
+	meshPort := flag.Int("mesh-port", meshPortFromEnv(), "UDP port of the WireGuard mesh interface")
 
 	flag.Parse()
 
@@ -175,6 +179,8 @@ func main() {
 		HeartbeatInterval: *heartbeatInterval,
 		CAFingerprint:     *caFingerprint,
 		BootstrapDir:      *bootstrapDir,
+		MeshDisabled:      *meshDisabled,
+		MeshPort:          *meshPort,
 	}
 
 	d, err := daemon.New(cfg)
@@ -190,4 +196,18 @@ func main() {
 	}
 
 	log.Println("[goploy-agent] process exited cleanly")
+}
+
+// meshPortFromEnv parses GOPLOY_MESH_PORT, defaulting to the standard WireGuard port.
+func meshPortFromEnv() int {
+	raw := getEnv("GOPLOY_MESH_PORT", "")
+	if raw == "" {
+		return mesh.DefaultPort
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p <= 0 || p > 65535 {
+		log.Printf("[goploy-agent] invalid GOPLOY_MESH_PORT %q, using %d", raw, mesh.DefaultPort)
+		return mesh.DefaultPort
+	}
+	return p
 }

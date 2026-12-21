@@ -34,7 +34,18 @@ type RouteConfig struct {
 	HealthCheckPath     string
 	HealthCheckInterval int
 	HealthCheckTimeout  int
+	// MeshRouting is set for a service that runs on several nodes. The node then also answers
+	// the service's traffic that other nodes forward over the WireGuard mesh, on the mesh entry
+	// point, and sends part of its own traffic to RemoteServers, the other nodes' mesh addresses.
+	MeshRouting   bool
+	RemoteServers []string
 }
+
+// MeshEntryPoint is the Traefik entry point for traffic forwarded by other nodes over the mesh.
+const MeshEntryPoint = "mesh"
+
+// MeshServiceHeader names the service a request forwarded over the mesh is for.
+const MeshServiceHeader = "X-Goploy-Mesh-Service"
 
 // DefaultPriority is the router priority of a service's own routing file.
 const DefaultPriority = 100

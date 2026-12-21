@@ -1,6 +1,6 @@
 ---
 title: "Running a Service on Several Nodes"
-description: "Spread one service over several servers and put a load balancer or DNS in front of them."
+description: "Spread one service over several servers and balance its traffic across them over a WireGuard mesh."
 ---
 
 ## What it does
@@ -26,16 +26,60 @@ A service is marked unhealthy only when **all** of its nodes are offline.
 
 - **Databases, Compose stacks and services with volumes** stay on their primary node: their data
   lives on one disk. The Nodes card says so and the API refuses the change.
-- Each node's Traefik only reaches the replicas on that node, so the traffic split is decided by
-  whatever sits in front of the nodes.
+- The mesh forwards plain HTTP between nodes. A service whose containers expect TLS themselves is
+  reached over the mesh like any other: through the node's Traefik, which terminated TLS already.
 
-## Spreading traffic
+## Load balancing across nodes
 
-Point the service's domain at every node, with any of:
+The nodes are joined by an encrypted **WireGuard mesh**. Every node's Traefik sends the service's
+requests to its own replicas *and* to the other nodes that run the service, so a request that
+reaches any node can be answered by any node. You do not need a load balancer in front of them.
+
+```
+client ──► node-sg Traefik (:80/:443) ──┬──► web replicas on node-sg
+                                        └──► 10.88.0.2:8088 ══ WireGuard ══► node-fra Traefik (mesh)
+                                                                                └──► web replicas on node-fra
+```
+
+How it works:
+
+- The agent makes a WireGuard key pair on the host (`/etc/goploy/wireguard/private.key`, never
+  sent anywhere) and brings up the `wg-goploy` interface. The master gives every node an address in
+  `10.88.0.0/16` and tells each node about the others with every heartbeat.
+- Traefik listens on the `mesh` entry point (port `8088`) for requests other nodes forward. The
+  agent adds a firewall rule that drops connections to that port unless they come in over
+  `wg-goploy`.
+- A forwarded request is answered by the receiving node's own replicas only, so it crosses the mesh
+  at most once.
+- A node is a backend only while it is online **and** has gone live with the service. A node you
+  just added gets traffic after its first deploy; a node that goes offline is dropped by the others
+  within a few seconds.
+- Set a **health check path** on the service. Traefik then checks every replica on every node and
+  stops sending traffic to one that fails, before the master even notices the node is gone.
+
+Requirements:
+
+- Linux kernel 5.6 or newer (WireGuard is built in), which every current distribution has.
+- **UDP port 51820** open between the nodes. Change it with `GOPLOY_MESH_PORT` on the agent.
+- Nodes installed before the mesh existed need the `mesh` entry point in
+  `/etc/goploy/traefik/traefik.yml` and port `8088` published by the `goploy-traefik` container;
+  re-run the installer, or add both by hand (see `deploy/traefik/traefik.yml`). Until then the node
+  stays out of the mesh and the agent log says why.
+- Set `GOPLOY_MESH_DISABLED=true` on an agent to keep its node out of the mesh.
+
+Without the mesh, each node's Traefik reaches only its own replicas, and the split is decided by
+whatever sits in front of the nodes.
+
+## Getting traffic to the nodes
+
+Point the service's domain at the nodes, with any of:
 
 - **DNS round-robin**: one `A` record per node address.
 - **Cloudflare Load Balancing** or a similar health-checked DNS service.
 - **A load balancer** (HAProxy, NGINX, a cloud load balancer) with the nodes as its backends.
+
+With the mesh, one node is enough for the traffic to be spread; pointing the domain at several
+nodes also survives the loss of a node.
 
 Each node orders its own Let's Encrypt certificate for the domain over HTTP-01. With DNS
 round-robin the challenge can land on another node and fail; use a DNS challenge, a load balancer

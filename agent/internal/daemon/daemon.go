@@ -20,6 +20,7 @@ import (
 	"github.com/ptkrisnaanggara/goploy/agent/internal/client"
 	"github.com/ptkrisnaanggara/goploy/agent/internal/deploy"
 	"github.com/ptkrisnaanggara/goploy/agent/internal/docker"
+	"github.com/ptkrisnaanggara/goploy/agent/internal/mesh"
 	"github.com/ptkrisnaanggara/goploy/agent/internal/metrics"
 	"github.com/ptkrisnaanggara/goploy/agent/internal/placeholder"
 	"github.com/ptkrisnaanggara/goploy/agent/internal/traefik"
@@ -43,6 +44,10 @@ type Config struct {
 	CAFingerprint string
 	// BootstrapDir optionally holds ca.crt and enroll-token written by a co-located master.
 	BootstrapDir string
+	// MeshDisabled keeps the node out of the WireGuard mesh between nodes.
+	MeshDisabled bool
+	// MeshPort is the UDP port of the mesh interface; 0 means mesh.DefaultPort.
+	MeshPort int
 }
 
 // State represents persistent node identity and credentials stored on disk
@@ -72,6 +77,7 @@ type Daemon struct {
 	state           State
 	containerEvents containerEventQueue
 	placeholder     *placeholder.Page
+	mesh            *mesh.Manager
 }
 
 func (d *Daemon) registerActiveDeploy(depID string, cancel context.CancelFunc) {
@@ -184,6 +190,10 @@ func New(cfg Config) (*Daemon, error) {
 		executor:      deploy.NewExecutor(dockerCli),
 		placeholder:   placeholder.New(),
 		activeDeploys: make(map[string]context.CancelFunc),
+	}
+
+	if dockerCli != nil && !cfg.MeshDisabled {
+		d.mesh = mesh.New(dockerCli, cfg.MeshPort)
 	}
 
 	d.loadState()
@@ -438,6 +448,9 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) {
 		ActiveDeploymentIds:  activeDeployments,
 		DeploymentContainers: deploymentContainers,
 	}
+	meshKey, meshPort := d.mesh.Status()
+	req.MeshPublicKey = meshKey
+	req.MeshListenPort = int32(meshPort)
 
 	// Dedicated RPC context with 5s timeout
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -462,6 +475,7 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) {
 		return
 	}
 	d.confirmBuild()
+	d.mesh.Apply(resp.GetMesh())
 }
 
 // confirmBuild leaves a note on the host that this build reached the master. The node's updater
@@ -1201,6 +1215,9 @@ type routeSyncPayload struct {
 	Routes []traefik.ComposeRoute `json:"routes,omitempty"`
 	// PathRoutes are domains restricted to a path prefix, kept out of Domains.
 	PathRoutes []traefik.PathRoute `json:"pathRoutes,omitempty"`
+	// MeshRouting and RemoteServers are set for a service on several nodes.
+	MeshRouting   bool     `json:"meshRouting,omitempty"`
+	RemoteServers []string `json:"remoteServers,omitempty"`
 }
 
 // ApplyRouteSyncAction decodes a sync-routes action payload and writes or removes the
@@ -1275,6 +1292,8 @@ func ApplyRouteSyncAction(ctx context.Context, dockerCli *docker.Client, dynamic
 		Network:         "goploy-network",
 		HealthCheckPath: payload.HealthCheckPath,
 		MaintenanceMode: payload.MaintenanceMode,
+		MeshRouting:     payload.MeshRouting,
+		RemoteServers:   payload.RemoteServers,
 	}
 	return traefik.WriteDynamicConfig(dynamicDir, cfg)
 }

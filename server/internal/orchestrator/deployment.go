@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"path/filepath"
 	"regexp"
@@ -898,6 +899,10 @@ type ServiceRouteSyncPayload struct {
 	Routes []ComposeRoute `json:"routes,omitempty"`
 	// PathRoutes are domains restricted to a path prefix; they are not in Domains.
 	PathRoutes []PathRoute `json:"pathRoutes,omitempty"`
+	// MeshRouting is set for a service on several nodes: the node also accepts the service's
+	// traffic that other nodes forward over the mesh, and RemoteServers are those other nodes.
+	MeshRouting   bool     `json:"meshRouting,omitempty"`
+	RemoteServers []string `json:"remoteServers,omitempty"`
 }
 
 // SyncServiceRoutes pushes the service's current domains and maintenance state directly to the
@@ -998,11 +1003,18 @@ func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) 
 		return err
 	}
 
+	nodes := o.ServiceNodeIDs(ctx, srv)
+	if len(nodes) > 1 {
+		payload.MeshRouting = true
+		payload.RemoteServers = o.MeshServersFor(ctx, srv, srv.NodeID)
+		if payloadBytes, err = json.Marshal(payload); err != nil {
+			return err
+		}
+	}
 	primaryErr := o.DispatchContainerAction(ctx, srv.NodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(payloadBytes))
 
 	// Extra nodes route the same domains, each under its own sslip.io name. Best effort: a node
 	// that misses this gets its routes again with the next deploy.
-	nodes := o.ServiceNodeIDs(ctx, srv)
 	if len(nodes) > 1 {
 		shared := make([]string, 0, len(domainList))
 		for _, d := range domainList {
@@ -1013,6 +1025,7 @@ func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) 
 		for _, nodeID := range nodes[1:] {
 			p := payload
 			p.Domains = append(append([]string(nil), shared...), o.nodeCanonicalDomain(ctx, srv.Slug, nodeID))
+			p.RemoteServers = o.MeshServersFor(ctx, srv, nodeID)
 			if b, err := json.Marshal(p); err == nil {
 				_ = o.DispatchContainerAction(ctx, nodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(b))
 			}
@@ -1503,6 +1516,9 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 				if ends {
 					terminal[t.nodeID] = true
 					anyFailed = anyFailed || chunk.IsError
+					if !chunk.IsError {
+						o.recordNodeRelease(bgCtx, srv.ID, t.nodeID, depID)
+					}
 				}
 				final := ends && len(terminal) == len(targets)
 				failed := anyFailed
@@ -1629,6 +1645,14 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 			}
 		}
 
+		// A service on several nodes also takes the traffic other nodes forward over the mesh,
+		// and sends part of its own traffic to the nodes that already run a release.
+		meshRouting := len(o.ServiceNodeIDs(bgCtx, srv)) > 1
+		if meshRouting {
+			envMap["_GOPLOY_MESH_ROUTING"] = "true"
+			setMeshServersEnv(envMap, o.MeshServersFor(bgCtx, srv, srv.NodeID))
+		}
+
 		deployReq := &goployv1.DeployRequest{
 			DeploymentId:  depID,
 			ServiceId:     srv.ID,
@@ -1675,6 +1699,9 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 		for _, t := range targets[1:] {
 			req := proto.Clone(deployReq).(*goployv1.DeployRequest)
 			req.Domains = append(append([]string(nil), userDomains...), o.nodeCanonicalDomain(bgCtx, srv.Slug, t.nodeID))
+			if meshRouting {
+				setMeshServersEnv(req.EnvVars, o.MeshServersFor(bgCtx, srv, t.nodeID))
+			}
 			select {
 			case t.sess.TaskChan <- &goployv1.MasterTask{
 				TaskId: depID,
@@ -1694,6 +1721,15 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 		case <-doneCh:
 			if o.deployQ.isCancelled(depID) || pipeCtx.Err() != nil {
 				return
+			}
+			// Nodes that went live in this deploy become backends of the others.
+			// It waits on the agents, so it runs beside the rest of the wrap-up.
+			if meshRouting {
+				go func() {
+					if err := o.SyncServiceRoutes(bgCtx, srv.ID); err != nil {
+						log.Printf("[mesh] sync routes of service %s after deploy %s: %v", srv.ID, depID, err)
+					}
+				}()
 			}
 			now := time.Now().UTC()
 			stepsMu.Lock()

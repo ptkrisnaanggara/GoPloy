@@ -56,6 +56,8 @@ The agent can be configured via environment variables or CLI flags passed to the
 | `--interval` | `GOPLOY_METRICS_INTERVAL` | `3s` | Interval for heartbeat and metrics. |
 | `--state-file` | `GOPLOY_STATE_FILE` | `/tmp/goploy-agent.json` | Path where local node registration state is persisted. |
 | *N/A* | `GOPLOY_TRAEFIK_DYNAMIC_DIR`| `/etc/goploy/traefik/dynamic` | Directory where Traefik dynamic YAML routes are written. |
+| `--mesh-port` | `GOPLOY_MESH_PORT` | `51820` | UDP port of the WireGuard mesh between nodes. Open it between the nodes. |
+| `--mesh-disabled` | `GOPLOY_MESH_DISABLED` | `false` | `true` keeps the node out of the mesh, so it does not balance traffic with other nodes. |
 
 ### Minimal Agent `.env` Example
 ```bash

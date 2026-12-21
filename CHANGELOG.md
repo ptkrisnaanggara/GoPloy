@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart, delete, limits and domain changes reach every node, and a service is unhealthy only when
   all its nodes are offline. Databases, Compose stacks and services with volumes stay on one node.
   See `docs/guides/multi-node.mdx`.
+- **Load balancing across nodes over a WireGuard mesh.** Each agent brings up a `wg-goploy`
+  interface (key kept on the host) and the master gives every node an address in `10.88.0.0/16`.
+  Traefik on each node sends a multi-node service's traffic to its own replicas and to the other
+  nodes that went live with the service, through a new `mesh` entry point on port 8088 that only
+  takes connections from the mesh. Offline nodes and nodes without a release are left out within a
+  few seconds. Needs UDP port 51820 between the nodes; `GOPLOY_MESH_DISABLED=true` opts a node out.
+  Existing nodes need the `mesh` entry point and port 8088 in their Traefik setup (re-run the
+  installer).
 
 ### Changed
 - **New name and mark.** The project is now GoPloy, with its own logo. Go modules live under

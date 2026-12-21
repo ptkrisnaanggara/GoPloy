@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -101,6 +102,12 @@ func handleUpdateServicePlacements(orch *orchestrator.Orchestrator) http.Handler
 			orch.RequestPlaceholderSync(nodeID)
 		}
 		orch.RequestPlaceholderSyncForService(r.Context(), srv)
+		// The remaining nodes stop forwarding traffic to the removed ones over the mesh.
+		if len(removed) > 0 {
+			go func(ctx context.Context, serviceID string) {
+				_ = orch.SyncServiceRoutes(ctx, serviceID)
+			}(context.WithoutCancel(r.Context()), srv.ID)
+		}
 
 		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
 			Action:     "update_service_placements",

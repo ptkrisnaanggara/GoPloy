@@ -623,8 +623,12 @@ type HeartbeatRequest struct {
 	// Container events since the last heartbeat that the master cannot see from telemetry,
 	// such as a process killed by the out-of-memory killer.
 	ContainerEvents []*ContainerEvent `protobuf:"bytes,17,rep,name=container_events,json=containerEvents,proto3" json:"container_events,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// WireGuard public key of this node's mesh interface, and the UDP port it listens on. Empty
+	// when the node cannot join the mesh, for example without the WireGuard kernel module.
+	MeshPublicKey  string `protobuf:"bytes,18,opt,name=mesh_public_key,json=meshPublicKey,proto3" json:"mesh_public_key,omitempty"`
+	MeshListenPort int32  `protobuf:"varint,19,opt,name=mesh_listen_port,json=meshListenPort,proto3" json:"mesh_listen_port,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *HeartbeatRequest) Reset() {
@@ -776,6 +780,20 @@ func (x *HeartbeatRequest) GetContainerEvents() []*ContainerEvent {
 	return nil
 }
 
+func (x *HeartbeatRequest) GetMeshPublicKey() string {
+	if x != nil {
+		return x.MeshPublicKey
+	}
+	return ""
+}
+
+func (x *HeartbeatRequest) GetMeshListenPort() int32 {
+	if x != nil {
+		return x.MeshListenPort
+	}
+	return 0
+}
+
 type ContainerEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ContainerName string                 `protobuf:"bytes,1,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
@@ -918,9 +936,11 @@ func (x *DeploymentContainerState) GetRouted() bool {
 }
 
 type HeartbeatResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Acknowledged  bool                   `protobuf:"varint,1,opt,name=acknowledged,proto3" json:"acknowledged,omitempty"`
-	Timestamp     int64                  `protobuf:"varint,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Acknowledged bool                   `protobuf:"varint,1,opt,name=acknowledged,proto3" json:"acknowledged,omitempty"`
+	Timestamp    int64                  `protobuf:"varint,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// The node's place in the mesh between nodes, sent once the node reported a mesh key.
+	Mesh          *MeshConfig `protobuf:"bytes,3,opt,name=mesh,proto3" json:"mesh,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -969,6 +989,138 @@ func (x *HeartbeatResponse) GetTimestamp() int64 {
 	return 0
 }
 
+func (x *HeartbeatResponse) GetMesh() *MeshConfig {
+	if x != nil {
+		return x.Mesh
+	}
+	return nil
+}
+
+// MeshConfig is what a node needs to bring up its side of the WireGuard mesh.
+type MeshConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// This node's address with prefix length, such as 10.88.0.2/16.
+	Address string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	// Every other node in the mesh that is online.
+	Peers         []*MeshPeer `protobuf:"bytes,2,rep,name=peers,proto3" json:"peers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MeshConfig) Reset() {
+	*x = MeshConfig{}
+	mi := &file_goploy_v1_agent_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MeshConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MeshConfig) ProtoMessage() {}
+
+func (x *MeshConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_goploy_v1_agent_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MeshConfig.ProtoReflect.Descriptor instead.
+func (*MeshConfig) Descriptor() ([]byte, []int) {
+	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *MeshConfig) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *MeshConfig) GetPeers() []*MeshPeer {
+	if x != nil {
+		return x.Peers
+	}
+	return nil
+}
+
+type MeshPeer struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	NodeId    string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	PublicKey string                 `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// host:port the peer's WireGuard interface listens on.
+	Endpoint string `protobuf:"bytes,3,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	// The peer's mesh address, without prefix length.
+	MeshIp        string `protobuf:"bytes,4,opt,name=mesh_ip,json=meshIp,proto3" json:"mesh_ip,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MeshPeer) Reset() {
+	*x = MeshPeer{}
+	mi := &file_goploy_v1_agent_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MeshPeer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MeshPeer) ProtoMessage() {}
+
+func (x *MeshPeer) ProtoReflect() protoreflect.Message {
+	mi := &file_goploy_v1_agent_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MeshPeer.ProtoReflect.Descriptor instead.
+func (*MeshPeer) Descriptor() ([]byte, []int) {
+	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *MeshPeer) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *MeshPeer) GetPublicKey() string {
+	if x != nil {
+		return x.PublicKey
+	}
+	return ""
+}
+
+func (x *MeshPeer) GetEndpoint() string {
+	if x != nil {
+		return x.Endpoint
+	}
+	return ""
+}
+
+func (x *MeshPeer) GetMeshIp() string {
+	if x != nil {
+		return x.MeshIp
+	}
+	return ""
+}
+
 type MasterTask struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	TaskId string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
@@ -986,7 +1138,7 @@ type MasterTask struct {
 
 func (x *MasterTask) Reset() {
 	*x = MasterTask{}
-	mi := &file_goploy_v1_agent_proto_msgTypes[10]
+	mi := &file_goploy_v1_agent_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -998,7 +1150,7 @@ func (x *MasterTask) String() string {
 func (*MasterTask) ProtoMessage() {}
 
 func (x *MasterTask) ProtoReflect() protoreflect.Message {
-	mi := &file_goploy_v1_agent_proto_msgTypes[10]
+	mi := &file_goploy_v1_agent_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1011,7 +1163,7 @@ func (x *MasterTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MasterTask.ProtoReflect.Descriptor instead.
 func (*MasterTask) Descriptor() ([]byte, []int) {
-	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{10}
+	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *MasterTask) GetTaskId() string {
@@ -1116,7 +1268,7 @@ type AgentTaskResult struct {
 
 func (x *AgentTaskResult) Reset() {
 	*x = AgentTaskResult{}
-	mi := &file_goploy_v1_agent_proto_msgTypes[11]
+	mi := &file_goploy_v1_agent_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1128,7 +1280,7 @@ func (x *AgentTaskResult) String() string {
 func (*AgentTaskResult) ProtoMessage() {}
 
 func (x *AgentTaskResult) ProtoReflect() protoreflect.Message {
-	mi := &file_goploy_v1_agent_proto_msgTypes[11]
+	mi := &file_goploy_v1_agent_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1141,7 +1293,7 @@ func (x *AgentTaskResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentTaskResult.ProtoReflect.Descriptor instead.
 func (*AgentTaskResult) Descriptor() ([]byte, []int) {
-	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{11}
+	return file_goploy_v1_agent_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *AgentTaskResult) GetTaskId() string {
@@ -1293,7 +1445,7 @@ const file_goploy_v1_agent_proto_rawDesc = "" +
 	"\vfinished_at\x18\x11 \x01(\tR\n" +
 	"finishedAt\x12\x1d\n" +
 	"\n" +
-	"oom_killed\x18\x12 \x01(\bR\toomKilled\"\x86\x06\n" +
+	"oom_killed\x18\x12 \x01(\bR\toomKilled\"\xd8\x06\n" +
 	"\x10HeartbeatRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vcpu_percent\x18\x02 \x01(\x01R\n" +
@@ -1316,7 +1468,9 @@ const file_goploy_v1_agent_proto_rawDesc = "" +
 	"\fagent_commit\x18\x0e \x01(\tR\vagentCommit\x12#\n" +
 	"\ragent_channel\x18\x0f \x01(\tR\fagentChannel\x12(\n" +
 	"\x10agent_build_time\x18\x10 \x01(\tR\x0eagentBuildTime\x12D\n" +
-	"\x10container_events\x18\x11 \x03(\v2\x19.goploy.v1.ContainerEventR\x0fcontainerEvents\"i\n" +
+	"\x10container_events\x18\x11 \x03(\v2\x19.goploy.v1.ContainerEventR\x0fcontainerEvents\x12&\n" +
+	"\x0fmesh_public_key\x18\x12 \x01(\tR\rmeshPublicKey\x12(\n" +
+	"\x10mesh_listen_port\x18\x13 \x01(\x05R\x0emeshListenPort\"i\n" +
 	"\x0eContainerEvent\x12%\n" +
 	"\x0econtainer_name\x18\x01 \x01(\tR\rcontainerName\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1c\n" +
@@ -1326,10 +1480,21 @@ const file_goploy_v1_agent_proto_rawDesc = "" +
 	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x16\n" +
 	"\x06health\x18\x04 \x01(\tR\x06health\x12\x16\n" +
-	"\x06routed\x18\x05 \x01(\bR\x06routed\"U\n" +
+	"\x06routed\x18\x05 \x01(\bR\x06routed\"\x80\x01\n" +
 	"\x11HeartbeatResponse\x12\"\n" +
 	"\facknowledged\x18\x01 \x01(\bR\facknowledged\x12\x1c\n" +
-	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\xcc\x02\n" +
+	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12)\n" +
+	"\x04mesh\x18\x03 \x01(\v2\x15.goploy.v1.MeshConfigR\x04mesh\"Q\n" +
+	"\n" +
+	"MeshConfig\x12\x18\n" +
+	"\aaddress\x18\x01 \x01(\tR\aaddress\x12)\n" +
+	"\x05peers\x18\x02 \x03(\v2\x13.goploy.v1.MeshPeerR\x05peers\"w\n" +
+	"\bMeshPeer\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x02 \x01(\tR\tpublicKey\x12\x1a\n" +
+	"\bendpoint\x18\x03 \x01(\tR\bendpoint\x12\x17\n" +
+	"\amesh_ip\x18\x04 \x01(\tR\x06meshIp\"\xcc\x02\n" +
 	"\n" +
 	"MasterTask\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x17\n" +
@@ -1368,7 +1533,7 @@ func file_goploy_v1_agent_proto_rawDescGZIP() []byte {
 	return file_goploy_v1_agent_proto_rawDescData
 }
 
-var file_goploy_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_goploy_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_goploy_v1_agent_proto_goTypes = []any{
 	(*EnrollRequest)(nil),            // 0: goploy.v1.EnrollRequest
 	(*RenewCertificateRequest)(nil),  // 1: goploy.v1.RenewCertificateRequest
@@ -1380,44 +1545,48 @@ var file_goploy_v1_agent_proto_goTypes = []any{
 	(*ContainerEvent)(nil),           // 7: goploy.v1.ContainerEvent
 	(*DeploymentContainerState)(nil), // 8: goploy.v1.DeploymentContainerState
 	(*HeartbeatResponse)(nil),        // 9: goploy.v1.HeartbeatResponse
-	(*MasterTask)(nil),               // 10: goploy.v1.MasterTask
-	(*AgentTaskResult)(nil),          // 11: goploy.v1.AgentTaskResult
-	(*DeployRequest)(nil),            // 12: goploy.v1.DeployRequest
-	(*ExecCommandRequest)(nil),       // 13: goploy.v1.ExecCommandRequest
-	(*ContainerActionRequest)(nil),   // 14: goploy.v1.ContainerActionRequest
-	(*GetContainerLogsRequest)(nil),  // 15: goploy.v1.GetContainerLogsRequest
-	(*DeployLogChunk)(nil),           // 16: goploy.v1.DeployLogChunk
-	(*ExecCommandResponse)(nil),      // 17: goploy.v1.ExecCommandResponse
-	(*ContainerActionResponse)(nil),  // 18: goploy.v1.ContainerActionResponse
-	(*ContainerLogsResponse)(nil),    // 19: goploy.v1.ContainerLogsResponse
+	(*MeshConfig)(nil),               // 10: goploy.v1.MeshConfig
+	(*MeshPeer)(nil),                 // 11: goploy.v1.MeshPeer
+	(*MasterTask)(nil),               // 12: goploy.v1.MasterTask
+	(*AgentTaskResult)(nil),          // 13: goploy.v1.AgentTaskResult
+	(*DeployRequest)(nil),            // 14: goploy.v1.DeployRequest
+	(*ExecCommandRequest)(nil),       // 15: goploy.v1.ExecCommandRequest
+	(*ContainerActionRequest)(nil),   // 16: goploy.v1.ContainerActionRequest
+	(*GetContainerLogsRequest)(nil),  // 17: goploy.v1.GetContainerLogsRequest
+	(*DeployLogChunk)(nil),           // 18: goploy.v1.DeployLogChunk
+	(*ExecCommandResponse)(nil),      // 19: goploy.v1.ExecCommandResponse
+	(*ContainerActionResponse)(nil),  // 20: goploy.v1.ContainerActionResponse
+	(*ContainerLogsResponse)(nil),    // 21: goploy.v1.ContainerLogsResponse
 }
 var file_goploy_v1_agent_proto_depIdxs = []int32{
 	5,  // 0: goploy.v1.HeartbeatRequest.containers:type_name -> goploy.v1.ContainerTelemetry
 	8,  // 1: goploy.v1.HeartbeatRequest.deployment_containers:type_name -> goploy.v1.DeploymentContainerState
 	7,  // 2: goploy.v1.HeartbeatRequest.container_events:type_name -> goploy.v1.ContainerEvent
-	12, // 3: goploy.v1.MasterTask.deploy:type_name -> goploy.v1.DeployRequest
-	13, // 4: goploy.v1.MasterTask.exec:type_name -> goploy.v1.ExecCommandRequest
-	14, // 5: goploy.v1.MasterTask.container_action:type_name -> goploy.v1.ContainerActionRequest
-	15, // 6: goploy.v1.MasterTask.container_logs:type_name -> goploy.v1.GetContainerLogsRequest
-	16, // 7: goploy.v1.AgentTaskResult.deploy_log:type_name -> goploy.v1.DeployLogChunk
-	17, // 8: goploy.v1.AgentTaskResult.exec_result:type_name -> goploy.v1.ExecCommandResponse
-	18, // 9: goploy.v1.AgentTaskResult.container_action_result:type_name -> goploy.v1.ContainerActionResponse
-	19, // 10: goploy.v1.AgentTaskResult.container_logs_result:type_name -> goploy.v1.ContainerLogsResponse
-	0,  // 11: goploy.v1.AgentService.Enroll:input_type -> goploy.v1.EnrollRequest
-	1,  // 12: goploy.v1.AgentService.RenewCertificate:input_type -> goploy.v1.RenewCertificateRequest
-	3,  // 13: goploy.v1.AgentService.RegisterNode:input_type -> goploy.v1.RegisterNodeRequest
-	6,  // 14: goploy.v1.AgentService.Heartbeat:input_type -> goploy.v1.HeartbeatRequest
-	11, // 15: goploy.v1.AgentService.StreamTasks:input_type -> goploy.v1.AgentTaskResult
-	2,  // 16: goploy.v1.AgentService.Enroll:output_type -> goploy.v1.CertificateResponse
-	2,  // 17: goploy.v1.AgentService.RenewCertificate:output_type -> goploy.v1.CertificateResponse
-	4,  // 18: goploy.v1.AgentService.RegisterNode:output_type -> goploy.v1.RegisterNodeResponse
-	9,  // 19: goploy.v1.AgentService.Heartbeat:output_type -> goploy.v1.HeartbeatResponse
-	10, // 20: goploy.v1.AgentService.StreamTasks:output_type -> goploy.v1.MasterTask
-	16, // [16:21] is the sub-list for method output_type
-	11, // [11:16] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	10, // 3: goploy.v1.HeartbeatResponse.mesh:type_name -> goploy.v1.MeshConfig
+	11, // 4: goploy.v1.MeshConfig.peers:type_name -> goploy.v1.MeshPeer
+	14, // 5: goploy.v1.MasterTask.deploy:type_name -> goploy.v1.DeployRequest
+	15, // 6: goploy.v1.MasterTask.exec:type_name -> goploy.v1.ExecCommandRequest
+	16, // 7: goploy.v1.MasterTask.container_action:type_name -> goploy.v1.ContainerActionRequest
+	17, // 8: goploy.v1.MasterTask.container_logs:type_name -> goploy.v1.GetContainerLogsRequest
+	18, // 9: goploy.v1.AgentTaskResult.deploy_log:type_name -> goploy.v1.DeployLogChunk
+	19, // 10: goploy.v1.AgentTaskResult.exec_result:type_name -> goploy.v1.ExecCommandResponse
+	20, // 11: goploy.v1.AgentTaskResult.container_action_result:type_name -> goploy.v1.ContainerActionResponse
+	21, // 12: goploy.v1.AgentTaskResult.container_logs_result:type_name -> goploy.v1.ContainerLogsResponse
+	0,  // 13: goploy.v1.AgentService.Enroll:input_type -> goploy.v1.EnrollRequest
+	1,  // 14: goploy.v1.AgentService.RenewCertificate:input_type -> goploy.v1.RenewCertificateRequest
+	3,  // 15: goploy.v1.AgentService.RegisterNode:input_type -> goploy.v1.RegisterNodeRequest
+	6,  // 16: goploy.v1.AgentService.Heartbeat:input_type -> goploy.v1.HeartbeatRequest
+	13, // 17: goploy.v1.AgentService.StreamTasks:input_type -> goploy.v1.AgentTaskResult
+	2,  // 18: goploy.v1.AgentService.Enroll:output_type -> goploy.v1.CertificateResponse
+	2,  // 19: goploy.v1.AgentService.RenewCertificate:output_type -> goploy.v1.CertificateResponse
+	4,  // 20: goploy.v1.AgentService.RegisterNode:output_type -> goploy.v1.RegisterNodeResponse
+	9,  // 21: goploy.v1.AgentService.Heartbeat:output_type -> goploy.v1.HeartbeatResponse
+	12, // 22: goploy.v1.AgentService.StreamTasks:output_type -> goploy.v1.MasterTask
+	18, // [18:23] is the sub-list for method output_type
+	13, // [13:18] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_goploy_v1_agent_proto_init() }
@@ -1427,13 +1596,13 @@ func file_goploy_v1_agent_proto_init() {
 	}
 	file_goploy_v1_deployment_proto_init()
 	file_goploy_v1_container_proto_init()
-	file_goploy_v1_agent_proto_msgTypes[10].OneofWrappers = []any{
+	file_goploy_v1_agent_proto_msgTypes[12].OneofWrappers = []any{
 		(*MasterTask_Deploy)(nil),
 		(*MasterTask_Exec)(nil),
 		(*MasterTask_ContainerAction)(nil),
 		(*MasterTask_ContainerLogs)(nil),
 	}
-	file_goploy_v1_agent_proto_msgTypes[11].OneofWrappers = []any{
+	file_goploy_v1_agent_proto_msgTypes[13].OneofWrappers = []any{
 		(*AgentTaskResult_DeployLog)(nil),
 		(*AgentTaskResult_ExecResult)(nil),
 		(*AgentTaskResult_ContainerActionResult)(nil),
@@ -1445,7 +1614,7 @@ func file_goploy_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_goploy_v1_agent_proto_rawDesc), len(file_goploy_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

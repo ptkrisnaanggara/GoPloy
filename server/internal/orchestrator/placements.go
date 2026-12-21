@@ -126,6 +126,13 @@ func (o *Orchestrator) SetServicePlacements(ctx context.Context, srv db.Service,
 			return nil, nil, err
 		}
 	}
+	// A node taken off the service no longer counts as running a release of it.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM service_node_releases WHERE service_id = ? AND node_id != ?
+		AND node_id NOT IN (SELECT node_id FROM service_placements WHERE service_id = ?)`,
+		srv.ID, srv.NodeID, srv.ID); err != nil {
+		return nil, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}

@@ -116,6 +116,10 @@ message HeartbeatRequest {
   // Container events since the last heartbeat that the master cannot see from telemetry,
   // such as a process killed by the out-of-memory killer.
   repeated ContainerEvent container_events = 17;
+  // WireGuard public key of this node's mesh interface, and the UDP port it listens on. Empty
+  // when the node cannot join the mesh, for example without the WireGuard kernel module.
+  string mesh_public_key = 18;
+  int32 mesh_listen_port = 19;
 }
 
 message ContainerEvent {
@@ -140,6 +144,25 @@ message DeploymentContainerState {
 message HeartbeatResponse {
   bool acknowledged = 1;
   int64 timestamp = 2;
+  // The node's place in the mesh between nodes, sent once the node reported a mesh key.
+  MeshConfig mesh = 3;
+}
+
+// MeshConfig is what a node needs to bring up its side of the WireGuard mesh.
+message MeshConfig {
+  // This node's address with prefix length, such as 10.88.0.2/16.
+  string address = 1;
+  // Every other node in the mesh that is online.
+  repeated MeshPeer peers = 2;
+}
+
+message MeshPeer {
+  string node_id = 1;
+  string public_key = 2;
+  // host:port the peer's WireGuard interface listens on.
+  string endpoint = 3;
+  // The peer's mesh address, without prefix length.
+  string mesh_ip = 4;
 }
 
 message MasterTask {

@@ -49,6 +49,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      # Traffic other nodes forward over the WireGuard mesh; the agent drops it from anywhere else.
+      - "8088:8088"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /etc/goploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro

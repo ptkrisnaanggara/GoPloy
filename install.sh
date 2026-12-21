@@ -105,6 +105,8 @@ traefik_service_block() {
     ports:
       - "80:80"
       - "443:443"
+      # Traffic other nodes forward over the WireGuard mesh; the agent drops it from anywhere else.
+      - "8088:8088"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /etc/goploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
@@ -872,6 +874,10 @@ entryPoints:
     address: ":80"
   websecure:
     address: ":443"
+  # Traffic other GoPloy nodes forward over the WireGuard mesh (wg-goploy). The agent's firewall
+  # rule drops connections to this port that do not come in over the mesh.
+  mesh:
+    address: ":8088"
 
 certificatesResolvers:
   letsencrypt:
@@ -1097,6 +1103,8 @@ $(goploy_image_lines console Dockerfile "${GOPLOY_SRC_DIR:-}/console")
     ports:
       - "80:80"
       - "443:443"
+      # Traffic other nodes forward over the WireGuard mesh; the agent drops it from anywhere else.
+      - "8088:8088"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /etc/goploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro

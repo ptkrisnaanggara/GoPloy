@@ -220,6 +220,10 @@ entryPoints:
     address: ":80"
   websecure:
     address: ":443"
+  # Traffic other GoPloy nodes forward over the WireGuard mesh (wg-goploy). The agent's firewall
+  # rule drops connections to this port that do not come in over the mesh.
+  mesh:
+    address: ":8088"
 
 certificatesResolvers:
   letsencrypt:
