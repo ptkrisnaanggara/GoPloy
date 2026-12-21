@@ -1,0 +1,235 @@
+import { afterEach, describe, expect, it, mock } from "bun:test"
+
+import {
+  formatRawEnv,
+  getServiceEnvVars,
+  normalizeEnvVarsPayload,
+  applyEnvPaste,
+  parseRawEnv,
+  previewEnvPaste,
+  updateServiceEnvVars,
+} from "../services/env.service"
+
+const originalFetch = globalThis.fetch
+
+afterEach(() => {
+  globalThis.fetch = originalFetch
+})
+
+describe("normalizeEnvVarsPayload", () => {
+  it("trims keys, coerces isSecret to boolean, and drops empty keys", () => {
+    expect(
+      normalizeEnvVarsPayload([
+        { key: "  APP_ENV  ", value: "production" },
+        { key: "SECRET_KEY", value: "s3cr3t", isSecret: true },
+        { key: "   ", value: "ignored" },
+      ])
+    ).toEqual([
+      { key: "APP_ENV", value: "production", isSecret: false },
+      { key: "SECRET_KEY", value: "s3cr3t", isSecret: true },
+    ])
+  })
+})
+
+describe("updateServiceEnvVars contract", () => {
+  it("sends PUT /api/v1/services/{id}/env with a plain JSON array [{key,value,isSecret}]", async () => {
+    let capturedUrl = ""
+    let capturedMethod = ""
+    let capturedBody = ""
+
+    globalThis.fetch = mock(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input)
+        capturedMethod = init?.method || "GET"
+        capturedBody = String(init?.body || "")
+        return new Response(
+          JSON.stringify([
+            {
+              id: "env-1",
+              key: "APP_ENV",
+              value: "production",
+              isSecret: false,
+            },
+            { id: "env-2", key: "API_TOKEN", value: "tok", isSecret: true },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      }
+    ) as unknown as typeof fetch
+
+    const result = await updateServiceEnvVars("srv-123", [
+      { key: "APP_ENV", value: "production" },
+      { key: "API_TOKEN", value: "tok", isSecret: true },
+      { key: "", value: "should-be-dropped" },
+    ])
+
+    expect(capturedUrl).toBe("/api/v1/services/srv-123/env")
+    expect(capturedMethod).toBe("PUT")
+
+    const parsed = JSON.parse(capturedBody)
+    expect(Array.isArray(parsed)).toBe(true)
+    expect(parsed).toEqual([
+      { key: "APP_ENV", value: "production", isSecret: false },
+      { key: "API_TOKEN", value: "tok", isSecret: true },
+    ])
+    expect(result).toEqual([
+      { key: "APP_ENV", value: "production", isSecret: false },
+      { key: "API_TOKEN", value: "tok", isSecret: true },
+    ])
+  })
+
+  it("URL-encodes service IDs in GET and PUT /services/{id}/env", async () => {
+    const seenUrls: string[] = []
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input))
+      return new Response(
+        JSON.stringify([
+          { id: "env-1", key: "FOO", value: "bar", isSecret: false },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }) as unknown as typeof fetch
+
+    const vars = await getServiceEnvVars("srv/alpha 1")
+    await updateServiceEnvVars("srv/alpha 1", [{ key: "FOO", value: "bar" }])
+
+    expect(seenUrls).toEqual([
+      "/api/v1/services/srv%2Falpha%201/env",
+      "/api/v1/services/srv%2Falpha%201/env",
+    ])
+    expect(vars).toEqual([{ key: "FOO", value: "bar", isSecret: false }])
+  })
+})
+
+describe("parseRawEnv", () => {
+  it("parses KEY=VALUE lines", () => {
+    expect(parseRawEnv("FOO=bar\nBAZ=qux")).toEqual([
+      { key: "FOO", value: "bar", isSecret: false },
+      { key: "BAZ", value: "qux", isSecret: false },
+    ])
+  })
+
+  it("skips blank lines and comments", () => {
+    expect(parseRawEnv("\n# a comment\nFOO=bar\n   \n#another\n")).toEqual([
+      { key: "FOO", value: "bar", isSecret: false },
+    ])
+  })
+
+  it("strips matching single or double quotes around the value", () => {
+    expect(parseRawEnv("FOO=\"bar\"\nBAZ='qux'")).toEqual([
+      { key: "FOO", value: "bar", isSecret: false },
+      { key: "BAZ", value: "qux", isSecret: false },
+    ])
+  })
+
+  it("does not strip mismatched quotes", () => {
+    expect(parseRawEnv("FOO=\"bar'")).toEqual([
+      { key: "FOO", value: "\"bar'", isSecret: false },
+    ])
+  })
+
+  it("flags keys or raw lines that look like secrets, keys, or tokens", () => {
+    const result = parseRawEnv(
+      "API_SECRET=abc\nAPI_KEY=def\nAUTH_TOKEN=ghi\nPLAIN=jkl"
+    )
+    expect(result).toEqual([
+      { key: "API_SECRET", value: "abc", isSecret: true },
+      { key: "API_KEY", value: "def", isSecret: true },
+      { key: "AUTH_TOKEN", value: "ghi", isSecret: true },
+      { key: "PLAIN", value: "jkl", isSecret: false },
+    ])
+  })
+
+  it("treats a key with no '=' as a key with an empty value", () => {
+    expect(parseRawEnv("STANDALONE_FLAG")).toEqual([
+      { key: "STANDALONE_FLAG", value: "", isSecret: false },
+    ])
+  })
+
+  it("drops lines that reduce to an empty key", () => {
+    expect(parseRawEnv("=value\n   =also-empty")).toEqual([])
+  })
+
+  it("returns an empty array for empty input", () => {
+    expect(parseRawEnv("")).toEqual([])
+  })
+
+  it("keeps a masked value secret when the variable is already stored as one", () => {
+    expect(
+      parseRawEnv("DB_PASS=••••••••\nPLAIN=x", [
+        { key: "DB_PASS", value: "••••••••", isSecret: true },
+      ])
+    ).toEqual([
+      { key: "DB_PASS", value: "••••••••", isSecret: true },
+      { key: "PLAIN", value: "x", isSecret: false },
+    ])
+  })
+})
+
+describe("formatRawEnv", () => {
+  it("joins KEY=VALUE pairs with newlines", () => {
+    expect(
+      formatRawEnv([
+        { key: "FOO", value: "bar" },
+        { key: "BAZ", value: "qux" },
+      ])
+    ).toBe("FOO=bar\nBAZ=qux")
+  })
+
+  it("returns an empty string for an empty list", () => {
+    expect(formatRawEnv([])).toBe("")
+  })
+
+  it("round-trips through parseRawEnv for simple values", () => {
+    const original = [
+      { key: "A", value: "1" },
+      { key: "B", value: "two" },
+    ]
+    const parsed = parseRawEnv(formatRawEnv(original))
+    expect(parsed.map((p) => ({ key: p.key, value: p.value }))).toEqual(
+      original
+    )
+  })
+})
+
+describe("parseRawEnv export prefix", () => {
+  it("accepts lines copied with `export `", () => {
+    expect(
+      parseRawEnv("export DB_HOST=db\nexport  PORT=80\n# c\nPLAIN=1").map(
+        (e) => [e.key, e.value]
+      )
+    ).toEqual([
+      ["DB_HOST", "db"],
+      ["PORT", "80"],
+      ["PLAIN", "1"],
+    ])
+  })
+})
+
+describe("previewEnvPaste", () => {
+  const current = [
+    { key: "A", value: "1", isSecret: false },
+    { key: "B", value: "2", isSecret: false },
+  ]
+  const pasted = [
+    { key: "A", value: "1", isSecret: false },
+    { key: "B", value: "changed", isSecret: false },
+    { key: "C", value: "3", isSecret: false },
+  ]
+
+  it("separates added, overwritten and unchanged keys", () => {
+    const preview = previewEnvPaste(current, pasted)
+    expect(preview.added.map((i) => i.key)).toEqual(["C"])
+    expect(preview.overwritten.map((i) => i.key)).toEqual(["B"])
+    expect(preview.unchanged.map((i) => i.key)).toEqual(["A"])
+  })
+
+  it("applies overwrites in place and appends new keys", () => {
+    const result = applyEnvPaste(current, previewEnvPaste(current, pasted))
+    expect(result.map((i) => `${i.key}=${i.value}`)).toEqual([
+      "A=1",
+      "B=changed",
+      "C=3",
+    ])
+  })
+})

@@ -1,0 +1,897 @@
+package deploy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/go-connections/nat"
+	"github.com/ptkrisnaanggara/goploy/agent/internal/docker"
+	"github.com/ptkrisnaanggara/goploy/agent/internal/traefik"
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+)
+
+// Executor coordinates container deployment lifecycle on worker nodes:
+// image pulling/building, container configuration, Traefik edge routing,
+// health probe verification, and preview deployment pruning.
+type Executor struct {
+	dockerCli            dockerEngine
+	composeRunner        ComposeCommandRunner
+	probeInterval        time.Duration
+	traefikConvergeDelay time.Duration
+}
+
+// NewExecutor creates a new deploy Executor backed by the local Docker engine.
+func NewExecutor(dockerCli *docker.Client) *Executor {
+	var eng dockerEngine
+	if dockerCli != nil {
+		eng = &dockerClientAdapter{cli: dockerCli}
+	}
+	return &Executor{
+		dockerCli:            eng,
+		probeInterval:        1 * time.Second,
+		traefikConvergeDelay: 1 * time.Second,
+	}
+}
+
+// ExecuteDeploy executes a deployment using a gRPC stream for log delivery.
+func (e *Executor) ExecuteDeploy(
+	ctx context.Context,
+	req *goployv1.DeployRequest,
+	stream goployv1.DeploymentService_DeployServer,
+) error {
+	var onLogChunk func(chunk *goployv1.DeployLogChunk)
+	if stream != nil {
+		onLogChunk = func(chunk *goployv1.DeployLogChunk) {
+			_ = stream.Send(chunk)
+		}
+	}
+	return e.ExecuteDeployWithCallback(ctx, req, onLogChunk)
+}
+
+// ExecuteDeployWithCallback manages the container deployment lifecycle: pulling or building
+// the application image, configuring Traefik preview routes, launching isolated Docker containers,
+// verifying health check probes, promoting canonical routing, and pruning older preview deployments.
+func (e *Executor) ExecuteDeployWithCallback(
+	ctx context.Context,
+	req *goployv1.DeployRequest,
+	onLogChunk func(chunk *goployv1.DeployLogChunk),
+) error {
+	depID := req.GetDeploymentId()
+	serviceName := req.GetServiceName()
+	if serviceName == "" {
+		serviceName = req.GetServiceId()
+	}
+
+	sendLog := func(step, msg string, isError bool) {
+		chunk := &goployv1.DeployLogChunk{
+			DeploymentId: depID,
+			Step:         step,
+			Message:      msg,
+			Timestamp:    time.Now().Unix(),
+			IsError:      isError,
+		}
+		if onLogChunk != nil {
+			onLogChunk(chunk)
+		}
+		log.Printf("[deploy-%s] [%s] %s", depID, step, msg)
+	}
+
+	sendLog("Queued", fmt.Sprintf("Deployment %s initialized for service %s", depID, serviceName), false)
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// If a Docker Compose definition was supplied, delegate to the compose runner.
+	if rawCompose := req.GetEnvVars()["_GOPLOY_COMPOSE_FILE"]; strings.TrimSpace(rawCompose) != "" {
+		return e.executeComposeDeploy(ctx, req, serviceName, rawCompose, sendLog)
+	}
+	if req.GetEnvVars()["_GOPLOY_COMPOSE_FROM_GIT"] == "1" {
+		return e.executeComposeDeploy(ctx, req, serviceName, "", sendLog)
+	}
+
+	commit8 := req.GetCommitHash()
+	if len(commit8) > 8 {
+		commit8 = commit8[:8]
+	}
+	if commit8 == "" || commit8 == "main" || commit8 == "master" {
+		cleanDep := strings.TrimPrefix(depID, "dep-")
+		if len(cleanDep) >= 8 {
+			commit8 = cleanDep[:8]
+		} else {
+			commit8 = "preview"
+		}
+	}
+
+	// containerName is goploy-app-<slug>-<commit8> to isolate deployments
+	containerName := fmt.Sprintf("goploy-app-%s-%s", serviceName, commit8)
+
+	// Step 1: Pull or Build Image
+	targetImage := req.GetImage()
+	if targetImage == "" {
+		targetImage = fmt.Sprintf("goploy/%s:%s", serviceName, commit8)
+	}
+
+	if req.GetRepository() != "" {
+		actualHash, err := e.handleGitBuild(ctx, req, targetImage, sendLog)
+		if err != nil {
+			return fmt.Errorf("git repository build failed: %w", err)
+		}
+		if actualHash != "" && (req.GetCommitHash() == "" || req.GetCommitHash() == "main" || req.GetCommitHash() == "master") {
+			commit8 = actualHash
+			if len(commit8) > 8 {
+				commit8 = commit8[:8]
+			}
+			containerName = fmt.Sprintf("goploy-app-%s-%s", serviceName, commit8)
+		}
+		sendLog("Push/Load image", fmt.Sprintf("Image %s ready for deployment", targetImage), false)
+	} else if e.dockerCli != nil && req.GetImage() != "" {
+		sendLog("Push/Load image", fmt.Sprintf("Pulling image %s...", targetImage), false)
+		pullOpts := image.PullOptions{}
+		if auth := req.GetEnvVars()["_GOPLOY_REGISTRY_AUTH"]; auth != "" {
+			pullOpts.RegistryAuth = auth
+			sendLog("Push/Load image", "Authenticating with private image registry...", false)
+		}
+		reader, err := e.dockerCli.ImagePull(ctx, targetImage, pullOpts)
+		if err == nil {
+			// The daemon reports a failed pull inside the stream as often as in the call.
+			_, err = io.Copy(io.Discard, reader)
+			_ = reader.Close()
+		}
+		if err == nil {
+			sendLog("Push/Load image", fmt.Sprintf("Successfully pulled %s", targetImage), false)
+		} else {
+			// A local copy is only an honest fallback offline and without registry credentials:
+			// with credentials set, a failed pull must not quietly run a stale image.
+			_, _, inspectErr := e.dockerCli.ImageInspectWithRaw(ctx, targetImage)
+			if pullOpts.RegistryAuth != "" || inspectErr != nil {
+				sendLog("Push/Load image", fmt.Sprintf("Error: pull failed: %v", err), true)
+				return fmt.Errorf("pull failed: %w", err)
+			}
+			sendLog("Push/Load image", fmt.Sprintf("Notice: pull failed (%v), using the image already on this node", err), false)
+		}
+	} else {
+		sendLog("Push/Load image", fmt.Sprintf("Using specified image %s", targetImage), false)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Step 2: Prepare Traefik Labels & Dynamic Config
+	targetPort := 80
+	if len(req.GetPorts()) > 0 && req.GetPorts()[0] > 0 {
+		targetPort = int(req.GetPorts()[0])
+	}
+
+	// Determine whether any production (non-preview) custom domain is present
+	hasCustomDomain := false
+	for _, d := range req.GetDomains() {
+		if !traefik.IsWildcardDomain(d) {
+			hasCustomDomain = true
+			break
+		}
+	}
+
+	// Domains restricted to a path prefix arrive separately so they never act as host catch-alls.
+	var pathRoutes []traefik.PathRoute
+	if raw := strings.TrimSpace(req.GetEnvVars()["_GOPLOY_PATH_ROUTES"]); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &pathRoutes); err != nil {
+			return fmt.Errorf("invalid _GOPLOY_PATH_ROUTES: %w", err)
+		}
+		for _, pr := range pathRoutes {
+			if pr.EnableTLS {
+				hasCustomDomain = true
+			}
+		}
+	}
+
+	// Separate preview domain (sslip.io / nip.io / xip.io) from canonical/custom domains
+	var previewDomains []string
+	var canonicalDomains []string
+
+	for _, d := range req.GetDomains() {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" {
+			continue
+		}
+		if traefik.IsWildcardDomain(trimmed) {
+			if strings.HasPrefix(trimmed, commit8+"-") {
+				previewDomains = append(previewDomains, trimmed)
+			}
+			canonicalDomains = append(canonicalDomains, trimmed)
+		} else {
+			canonicalDomains = append(canonicalDomains, trimmed)
+		}
+	}
+
+	// If no commit-specific preview domain was found, fallback to wildcard preview domains only
+	if len(previewDomains) == 0 {
+		for _, d := range req.GetDomains() {
+			if trimmed := strings.TrimSpace(d); traefik.IsWildcardDomain(trimmed) {
+				previewDomains = append(previewDomains, trimmed)
+			}
+		}
+	}
+
+	dynamicDir := os.Getenv("GOPLOY_TRAEFIK_DYNAMIC_DIR")
+	if dynamicDir == "" {
+		dynamicDir = "/etc/goploy/traefik/dynamic"
+	}
+
+	// Read before this deploy rewrites the canonical route: these are the replicas an autoscale
+	// deploy replaces.
+	var replacedHosts []string
+	if req.GetEnvVars()["_GOPLOY_REPLACE_LIVE"] == "true" {
+		replacedHosts = traefik.ServerHosts(dynamicDir, serviceName)
+	}
+
+	replicas := parseDesiredReplicas(req.GetEnvVars())
+	replicaNames := make([]string, 0, replicas)
+	if replicas == 1 {
+		replicaNames = append(replicaNames, containerName)
+	} else {
+		for idx := 0; idx < replicas; idx++ {
+			replicaNames = append(replicaNames, fmt.Sprintf("%s-r%d", containerName, idx))
+		}
+	}
+
+	// 1. Write preview dynamic config specifically for this commit (if preview domains present)
+	var traefikLabels map[string]string
+	if len(previewDomains) > 0 {
+		previewCfg := traefik.RouteConfig{
+			ServiceName:    serviceName,
+			ConfigName:     fmt.Sprintf("%s-%s", serviceName, commit8),
+			ContainerName:  replicaNames[0],
+			ContainerNames: replicaNames,
+			Domains:        previewDomains,
+			TargetPort:     targetPort,
+			EnableTLS:      false,
+			Network:        "goploy-network",
+			Priority:       traefik.PreviewPriority,
+		}
+		_ = traefik.WriteDynamicConfig(dynamicDir, previewCfg)
+		traefikLabels = traefik.GenerateLabels(previewCfg)
+	} else {
+		traefikLabels = make(map[string]string)
+	}
+
+	traefikLabels["goploy.service.id"] = req.GetServiceId()
+	traefikLabels["goploy.service.name"] = serviceName
+	traefikLabels["goploy.deployment.id"] = depID
+	traefikLabels["goploy.commit.prefix"] = commit8
+
+	if len(req.GetDomains()) > 0 {
+		sendLog("Deploy", fmt.Sprintf("Prepared Traefik routing rules for %d domains (port %d, replicas %d)", len(req.GetDomains()), targetPort, replicas), false)
+	} else if req.GetPublishToHost() {
+		sendLog("Deploy", fmt.Sprintf("Direct TCP host port exposure (port %d, no HTTP routing)", targetPort), false)
+	}
+
+	// Step 3: Run Container(s)
+	var healthConfig *container.HealthConfig
+	if e.dockerCli != nil {
+		// Convert env vars map to slice (skip internal GoPloy orchestrator signals)
+		envList := make([]string, 0, len(req.GetEnvVars()))
+		for k, v := range req.GetEnvVars() {
+			if strings.HasPrefix(k, "_GOPLOY_") {
+				continue
+			}
+			envList = append(envList, fmt.Sprintf("%s=%s", k, v))
+		}
+
+		exposedPorts, portBindings, hostPortsToRelease, portLogs := buildContainerPorts(targetImage, req.GetEnvVars(), targetPort, req.GetPublishToHost())
+		for _, hp := range hostPortsToRelease {
+			e.releaseServiceHostPort(ctx, req.GetServiceId(), serviceName, replicaNames[0], hp, sendLog)
+		}
+		for _, pl := range portLogs {
+			sendLog("Deploy", pl, false)
+		}
+
+		var containerResources container.Resources
+		if req.GetCpuLimit() > 0 {
+			containerResources.NanoCPUs = int64(req.GetCpuLimit() * 1e9)
+		}
+		if req.GetMemoryLimitMb() > 0 {
+			memBytes := req.GetMemoryLimitMb() * 1024 * 1024
+			containerResources.Memory = memBytes
+			containerResources.MemorySwap = memBytes
+		}
+
+		binds := buildContainerBinds(serviceName, targetImage, req.GetEnvVars())
+
+		var healthDesc string
+		healthConfig, healthDesc = buildContainerHealthConfig(targetImage, req.GetEnvVars(), targetPort)
+		if healthConfig != nil && healthDesc != "" {
+			sendLog("Health check", healthDesc, false)
+		}
+
+		logConfig := container.LogConfig{
+			Type: "json-file",
+			Config: map[string]string{
+				"max-size": "50m",
+				"max-file": "3",
+			},
+		}
+
+		containerCmd := buildDatabaseContainerCmd(targetImage, req.GetEnvVars())
+
+		cleanupReplicas := func(started []string) {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = os.Remove(filepath.Join(dynamicDir, fmt.Sprintf("%s-%s.yml", serviceName, commit8)))
+			for _, name := range started {
+				_ = e.dockerCli.ContainerStop(cleanupCtx, name, container.StopOptions{})
+				_ = e.dockerCli.ContainerRemove(cleanupCtx, name, container.RemoveOptions{Force: true})
+			}
+		}
+
+		var startedReplicas []string
+		for idx, rName := range replicaNames {
+			if err := ctx.Err(); err != nil {
+				cleanupReplicas(startedReplicas)
+				return err
+			}
+			// Stop & remove existing container with the same name if exists (re-deploying same commit)
+			_ = e.dockerCli.ContainerStop(ctx, rName, container.StopOptions{})
+			_ = e.dockerCli.ContainerRemove(ctx, rName, container.RemoveOptions{Force: true})
+
+			replicaLabels := make(map[string]string, len(traefikLabels)+1)
+			for lk, lv := range traefikLabels {
+				replicaLabels[lk] = lv
+			}
+			if replicas > 1 {
+				replicaLabels["goploy.replica.index"] = strconv.Itoa(idx)
+			}
+
+			// Bind static host ports ONLY on replica 0 so replicas 1..N never collide on host ports.
+			var replicaPortBindings nat.PortMap
+			if idx == 0 {
+				replicaPortBindings = portBindings
+			}
+
+			resp, err := e.dockerCli.ContainerCreate(
+				ctx,
+				&container.Config{
+					Image:        targetImage,
+					Cmd:          containerCmd,
+					Env:          envList,
+					Labels:       replicaLabels,
+					ExposedPorts: exposedPorts,
+					Healthcheck:  healthConfig,
+				},
+				&container.HostConfig{
+					RestartPolicy: container.RestartPolicy{Name: "unless-stopped"},
+					PortBindings:  replicaPortBindings,
+					Resources:     containerResources,
+					Binds:         binds,
+					LogConfig:     logConfig,
+				},
+				&network.NetworkingConfig{
+					EndpointsConfig: map[string]*network.EndpointSettings{
+						"goploy-network": {},
+					},
+				},
+				nil,
+				rName,
+			)
+			if err == nil {
+				startErr := e.dockerCli.ContainerStart(ctx, resp.ID, container.StartOptions{})
+				// A busy host port must only cost us that one binding: retry without it and keep the rest.
+				for remaining := replicaPortBindings; startErr != nil && isPortConflict(startErr) && len(remaining) > 0; {
+					var dropped []string
+					remaining, dropped = dropConflictingBinding(remaining, startErr.Error())
+					sendLog("Deploy", fmt.Sprintf("Notice: host port conflict (%v). Dropping binding(s) %s and keeping %d other port(s).", startErr, strings.Join(dropped, ", "), countBindings(remaining)), false)
+
+					_ = e.dockerCli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+					respRetry, createRetryErr := e.dockerCli.ContainerCreate(
+						ctx,
+						&container.Config{
+							Image:        targetImage,
+							Cmd:          containerCmd,
+							Env:          envList,
+							Labels:       replicaLabels,
+							ExposedPorts: exposedPorts,
+							Healthcheck:  healthConfig,
+						},
+						&container.HostConfig{
+							RestartPolicy: container.RestartPolicy{Name: "unless-stopped"},
+							PortBindings:  remaining,
+							Resources:     containerResources,
+							Binds:         binds,
+							LogConfig:     logConfig,
+						},
+						&network.NetworkingConfig{
+							EndpointsConfig: map[string]*network.EndpointSettings{
+								"goploy-network": {},
+							},
+						},
+						nil,
+						rName,
+					)
+					if createRetryErr != nil {
+						startErr = createRetryErr
+						break
+					}
+					resp = respRetry
+					startErr = e.dockerCli.ContainerStart(ctx, resp.ID, container.StartOptions{})
+				}
+
+				if startErr != nil {
+					cleanupReplicas(startedReplicas)
+					shortID := resp.ID
+					if len(shortID) > 12 {
+						shortID = shortID[:12]
+					}
+					sendLog("Deploy", fmt.Sprintf("Error: could not start container %s (%s): %v", shortID, rName, startErr), true)
+					return fmt.Errorf("failed to start container %s: %w", shortID, startErr)
+				}
+				shortID := resp.ID
+				if len(shortID) > 12 {
+					shortID = shortID[:12]
+				}
+				startedReplicas = append(startedReplicas, rName)
+				sendLog("Deploy", fmt.Sprintf("Container %s (%s) started successfully", shortID, rName), false)
+			} else {
+				cleanupReplicas(startedReplicas)
+				sendLog("Deploy", fmt.Sprintf("Error: could not create container %s: %v", rName, err), true)
+				return fmt.Errorf("failed to create container %s: %w", rName, err)
+			}
+		}
+
+		// Step 4: Health Check & Live (verify ALL replicas)
+		sendLog("Health check", "Verifying service container status...", false)
+		maxAttempts := 15
+		if healthConfig != nil {
+			maxAttempts = 35 // Allow up to 35s for health check warming up
+		}
+
+		for _, rName := range replicaNames {
+			healthy := false
+			var lastInspectErr error
+
+			for i := 0; i < maxAttempts; i++ {
+				if i > 0 {
+					wait := e.probeInterval
+					if wait <= 0 {
+						wait = 1 * time.Second
+					}
+					select {
+					case <-ctx.Done():
+						cleanupReplicas(startedReplicas)
+						return ctx.Err()
+					case <-time.After(wait):
+					}
+				}
+				inspect, err := e.dockerCli.ContainerInspect(ctx, rName)
+				if err != nil {
+					lastInspectErr = err
+					continue
+				}
+
+				if inspect.State != nil {
+					if !inspect.State.Running && inspect.State.ExitCode != 0 {
+						cleanupReplicas(startedReplicas)
+						errMsg := fmt.Sprintf("Health check FAILED: container %s exited prematurely with code %d (Error: %s)", rName, inspect.State.ExitCode, inspect.State.Error)
+						sendLog("Health check", errMsg, true)
+						return fmt.Errorf("container exited prematurely with code %d", inspect.State.ExitCode)
+					}
+					if inspect.State.OOMKilled {
+						cleanupReplicas(startedReplicas)
+						errMsg := fmt.Sprintf("Health check FAILED: container %s terminated by OOM killer", rName)
+						sendLog("Health check", errMsg, true)
+						return fmt.Errorf("container terminated by OOM killer")
+					}
+					hasHealthProbe := healthConfig != nil
+					if inspect.State.Health != nil {
+						switch inspect.State.Health.Status {
+						case "unhealthy":
+							cleanupReplicas(startedReplicas)
+							errMsg := fmt.Sprintf("Health check FAILED: container %s reported unhealthy status", rName)
+							sendLog("Health check", errMsg, true)
+							return fmt.Errorf("container reported unhealthy status")
+						case "healthy":
+							healthy = true
+						case "starting":
+							// Container healthcheck is still warming up; wait for next probe
+						default:
+							if !hasHealthProbe && inspect.State.Running {
+								if i > 0 {
+									healthy = true
+								}
+							}
+						}
+					} else if !hasHealthProbe && inspect.State.Running {
+						// Verify container stability on startup
+						if i > 0 {
+							healthy = true
+						}
+					}
+
+					if healthy {
+						break
+					}
+				}
+			}
+
+			if !healthy {
+				cleanupReplicas(startedReplicas)
+				errMsg := fmt.Sprintf("Health check FAILED: container %s did not become healthy within timeout", rName)
+				if lastInspectErr != nil {
+					errMsg = fmt.Sprintf("Health check FAILED: %v", lastInspectErr)
+				}
+				sendLog("Health check", errMsg, true)
+				return fmt.Errorf("%s", errMsg)
+			}
+
+			sendLog("Health check", fmt.Sprintf("Health check passed: container %s is running and stable", rName), false)
+		}
+
+		if err := ctx.Err(); err != nil {
+			cleanupReplicas(startedReplicas)
+			return err
+		}
+
+		// Safely promote canonical domain routing ONLY after all replicas pass health check
+		if len(canonicalDomains) > 0 {
+			canonicalCfg := traefik.RouteConfig{
+				ServiceName:     serviceName,
+				ConfigName:      serviceName, // writes to <serviceName>.yml
+				ContainerName:   replicaNames[0],
+				ContainerNames:  replicaNames,
+				Domains:         canonicalDomains,
+				TargetPort:      targetPort,
+				PathRoutes:      pathRoutes,
+				EnableTLS:       hasCustomDomain,
+				Network:         "goploy-network",
+				MaintenanceMode: req.GetEnvVars()["GOPLOY_MAINTENANCE_MODE"] == "true",
+			}
+			_ = traefik.WriteDynamicConfig(dynamicDir, canonicalCfg)
+			sendLog("Deploy", fmt.Sprintf("Canonical domain routing updated to %s", strings.Join(replicaNames, ", ")), false)
+
+			// Allow Traefik dynamic file provider to converge before terminating old containers
+			if e.traefikConvergeDelay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(e.traefikConvergeDelay):
+				}
+			}
+		}
+	} else {
+		sendLog("Deploy", fmt.Sprintf("Container %s registered in orchestrator", strings.Join(replicaNames, ", ")), false)
+		sendLog("Health check", "Verifying service container status...", false)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Routing already points at replicaNames; drop same-revision containers left over from a
+	// different replica count.
+	e.removeStaleReplicas(ctx, containerName, replicaNames, sendLog)
+	e.removeReplacedRevision(ctx, replacedHosts, replicaNames, serviceName, commit8, dynamicDir, sendLog)
+
+	// Retention Pruning: enforce maximum number of retained preview deployments
+	e.pruneOldDeployments(ctx, req, dynamicDir, sendLog)
+
+	sendLog("Live", fmt.Sprintf("Service %s is live and ready to receive traffic!", serviceName), false)
+
+	return nil
+}
+
+// buildContainerHealthConfig builds a Docker container HealthConfig using protocol-appropriate
+// readiness probes for databases (never HTTP) and HTTP GET probes for application services.
+func buildContainerHealthConfig(image string, envVars map[string]string, targetPort int) (*container.HealthConfig, string) {
+	interval := 15 * time.Second
+	if v, err := strconv.Atoi(envVars["GOPLOY_HEALTHCHECK_INTERVAL"]); err == nil && v > 0 {
+		interval = time.Duration(v) * time.Second
+	}
+	timeout := 5 * time.Second
+	if v, err := strconv.Atoi(envVars["GOPLOY_HEALTHCHECK_TIMEOUT"]); err == nil && v > 0 {
+		timeout = time.Duration(v) * time.Second
+	}
+	retries := 3
+	if v, err := strconv.Atoi(envVars["GOPLOY_HEALTHCHECK_RETRIES"]); err == nil && v > 0 {
+		retries = v
+	}
+	startPeriod := 5 * time.Second
+	if v, err := strconv.Atoi(envVars["GOPLOY_HEALTHCHECK_INITIAL_DELAY"]); err == nil && v > 0 {
+		startPeriod = time.Duration(v) * time.Second
+	}
+	checkPort := targetPort
+	if v, err := strconv.Atoi(envVars["GOPLOY_HEALTHCHECK_PORT"]); err == nil && v > 0 {
+		checkPort = v
+	}
+
+	lowerImg := strings.ToLower(image)
+	isDatabase := strings.EqualFold(envVars["_GOPLOY_SERVICE_TYPE"], "database") ||
+		strings.EqualFold(envVars["GOPLOY_SERVICE_TYPE"], "database")
+
+	var dbCmd string
+	var dbLabel string
+	switch {
+	case strings.Contains(lowerImg, "postgres"):
+		dbCmd = `pg_isready -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}"`
+		dbLabel = "pg_isready"
+	case strings.Contains(lowerImg, "mysql") || strings.Contains(lowerImg, "mariadb"):
+		dbCmd = `mysqladmin ping -h 127.0.0.1 -u root ${MYSQL_ROOT_PASSWORD:+-p"$MYSQL_ROOT_PASSWORD"}`
+		dbLabel = "mysqladmin ping"
+	case strings.Contains(lowerImg, "redis") || strings.Contains(lowerImg, "valkey"):
+		if envVars["REDIS_PASSWORD"] != "" {
+			dbCmd = `redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG`
+		} else {
+			dbCmd = `if [ -n "$REDIS_PASSWORD" ]; then redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping; else redis-cli ping; fi | grep -q PONG`
+		}
+		dbLabel = "redis-cli ping"
+	case strings.Contains(lowerImg, "mongo"):
+		dbCmd = `mongosh --quiet --eval "db.adminCommand('ping').ok" || mongo --quiet --eval "db.adminCommand('ping').ok"`
+		dbLabel = "mongosh ping"
+	case isDatabase:
+		if checkPort <= 0 {
+			checkPort = 5432
+		}
+		dbCmd = fmt.Sprintf(`nc -z 127.0.0.1 %d || (exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null || exit 1`, checkPort, checkPort)
+		dbLabel = fmt.Sprintf("TCP 127.0.0.1:%d", checkPort)
+	}
+
+	if dbCmd != "" {
+		return &container.HealthConfig{
+			Test:        []string{"CMD-SHELL", dbCmd},
+			Interval:    interval,
+			Timeout:     timeout,
+			Retries:     retries,
+			StartPeriod: startPeriod,
+		}, fmt.Sprintf("Configured database readiness probe: %s (every %v, retries %d)", dbLabel, interval, retries)
+	}
+
+	if healthPath := envVars["GOPLOY_HEALTHCHECK_PATH"]; healthPath != "" {
+		return &container.HealthConfig{
+			Test:        []string{"CMD-SHELL", fmt.Sprintf("wget -q -O - http://127.0.0.1:%d%s > /dev/null || curl -f http://127.0.0.1:%d%s > /dev/null || exit 1", checkPort, healthPath, checkPort, healthPath)},
+			Interval:    interval,
+			Timeout:     timeout,
+			Retries:     retries,
+			StartPeriod: startPeriod,
+		}, fmt.Sprintf("Configured container health probe: GET http://127.0.0.1:%d%s (every %v, retries %d)", checkPort, healthPath, interval, retries)
+	}
+
+	return nil, ""
+}
+
+func isDatabaseWorkload(image string, envVars map[string]string) bool {
+	if strings.EqualFold(envVars["_GOPLOY_SERVICE_TYPE"], "database") ||
+		strings.EqualFold(envVars["GOPLOY_SERVICE_TYPE"], "database") {
+		return true
+	}
+	lowerImg := strings.ToLower(image)
+	return strings.Contains(lowerImg, "postgres") ||
+		strings.Contains(lowerImg, "mysql") ||
+		strings.Contains(lowerImg, "mariadb") ||
+		strings.Contains(lowerImg, "redis") ||
+		strings.Contains(lowerImg, "valkey") ||
+		strings.Contains(lowerImg, "mongo")
+}
+
+// resolveHostBindIP determines whether and on which host interface to bind a container port.
+// Database services bind to 127.0.0.1 by default and only expose on 0.0.0.0 when publishToHost
+// is explicitly opted in.
+func resolveHostBindIP(image string, envVars map[string]string, publishToHost bool) (string, bool) {
+	if publishToHost {
+		return "0.0.0.0", true
+	}
+	if isDatabaseWorkload(image, envVars) {
+		return "127.0.0.1", true
+	}
+	return "", false
+}
+
+// buildDatabaseContainerCmd returns engine-specific command arguments (such as Redis --requirepass).
+func buildDatabaseContainerCmd(image string, envVars map[string]string) []string {
+	lowerImg := strings.ToLower(image)
+	if strings.Contains(lowerImg, "redis") || strings.Contains(lowerImg, "valkey") {
+		if pass := strings.TrimSpace(envVars["REDIS_PASSWORD"]); pass != "" {
+			return []string{"redis-server", "--requirepass", pass}
+		}
+	}
+	return nil
+}
+
+func parseDesiredReplicas(envVars map[string]string) int {
+	if raw := strings.TrimSpace(envVars["_GOPLOY_REPLICAS"]); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n < 1 {
+				return 1
+			}
+			if n > 20 {
+				return 20
+			}
+			return n
+		}
+	}
+	return 1
+}
+
+type portMappingSpec struct {
+	HostPort      int    `json:"hostPort"`
+	ContainerPort int    `json:"containerPort"`
+	Protocol      string `json:"protocol"`
+	HostIP        string `json:"hostIp,omitempty"`
+}
+
+// buildContainerPorts builds ExposedPorts and HostConfig.PortBindings from explicit
+// TCP/UDP portMappings (_GOPLOY_PORT_MAPPINGS) plus default publishToHost/DB host binding.
+func buildContainerPorts(targetImage string, envVars map[string]string, targetPort int, publishToHost bool) (nat.PortSet, nat.PortMap, []int, []string) {
+	exposedPorts := make(nat.PortSet)
+	portBindings := make(nat.PortMap)
+	var releasePorts []int
+	seenRelease := make(map[int]bool)
+	var logs []string
+
+	addRelease := func(hp int) {
+		if hp > 0 && !seenRelease[hp] {
+			seenRelease[hp] = true
+			releasePorts = append(releasePorts, hp)
+		}
+	}
+
+	if raw := strings.TrimSpace(envVars["_GOPLOY_PORT_MAPPINGS"]); raw != "" && raw != "[]" {
+		var mappings []portMappingSpec
+		if err := json.Unmarshal([]byte(raw), &mappings); err == nil {
+			for _, m := range mappings {
+				if m.HostPort < 1 || m.HostPort > 65535 || m.ContainerPort < 1 || m.ContainerPort > 65535 {
+					continue
+				}
+				proto := strings.ToLower(strings.TrimSpace(m.Protocol))
+				if proto != "udp" {
+					proto = "tcp"
+				}
+				hostIP := strings.TrimSpace(m.HostIP)
+				if hostIP == "" {
+					hostIP = "0.0.0.0"
+				}
+				portKey, err := nat.NewPort(proto, strconv.Itoa(m.ContainerPort))
+				if err != nil {
+					continue
+				}
+				exposedPorts[portKey] = struct{}{}
+				portBindings[portKey] = append(portBindings[portKey], nat.PortBinding{
+					HostIP:   hostIP,
+					HostPort: strconv.Itoa(m.HostPort),
+				})
+				addRelease(m.HostPort)
+				logs = append(logs, fmt.Sprintf("Publishing host port %s:%d -> %d/%s", hostIP, m.HostPort, m.ContainerPort, proto))
+			}
+		}
+	}
+
+	if hostBindIP, shouldBind := resolveHostBindIP(targetImage, envVars, publishToHost); shouldBind && targetPort > 0 {
+		portKey := nat.Port(fmt.Sprintf("%d/tcp", targetPort))
+		if _, alreadyBound := portBindings[portKey]; !alreadyBound {
+			exposedPorts[portKey] = struct{}{}
+			portBindings[portKey] = []nat.PortBinding{
+				{
+					HostIP:   hostBindIP,
+					HostPort: fmt.Sprintf("%d", targetPort),
+				},
+			}
+			addRelease(targetPort)
+			logs = append(logs, fmt.Sprintf("Publishing host port %s:%d -> %d/tcp", hostBindIP, targetPort, targetPort))
+		}
+	}
+
+	return exposedPorts, portBindings, releasePorts, logs
+}
+
+type volumeMountSpec struct {
+	Type     string `json:"type"`
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// buildContainerBinds assembles Docker HostConfig.Binds from explicit service volume mounts
+// (_GOPLOY_VOLUMES) and engine-default database data volumes without duplicating explicit targets.
+func buildContainerBinds(serviceName, targetImage string, envVars map[string]string) []string {
+	var binds []string
+	declaredTargets := make(map[string]bool)
+
+	if raw := strings.TrimSpace(envVars["_GOPLOY_VOLUMES"]); raw != "" && raw != "[]" {
+		var specs []volumeMountSpec
+		if err := json.Unmarshal([]byte(raw), &specs); err == nil {
+			for _, v := range specs {
+				src := strings.TrimSpace(v.Source)
+				dst := strings.TrimSpace(v.Target)
+				if src == "" || dst == "" {
+					continue
+				}
+				cleanDst := filepath.Clean(dst)
+				if declaredTargets[cleanDst] {
+					continue
+				}
+				declaredTargets[cleanDst] = true
+				bind := fmt.Sprintf("%s:%s", src, dst)
+				if v.ReadOnly {
+					bind += ":ro"
+				}
+				binds = append(binds, bind)
+			}
+		}
+	}
+
+	lowerImg := strings.ToLower(targetImage)
+	var autoDBTarget string
+	switch {
+	case strings.Contains(lowerImg, "postgres"):
+		autoDBTarget = "/var/lib/postgresql/data"
+	case strings.Contains(lowerImg, "mysql") || strings.Contains(lowerImg, "mariadb"):
+		autoDBTarget = "/var/lib/mysql"
+	case strings.Contains(lowerImg, "redis") || strings.Contains(lowerImg, "valkey"):
+		autoDBTarget = "/data"
+	case strings.Contains(lowerImg, "mongo"):
+		autoDBTarget = "/data/db"
+	}
+	if autoDBTarget != "" && !declaredTargets[filepath.Clean(autoDBTarget)] {
+		binds = append(binds, fmt.Sprintf("goploy-data-%s:%s", serviceName, autoDBTarget))
+	}
+
+	return binds
+}
+
+func isPortConflict(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "port is already allocated") || strings.Contains(m, "address already in use")
+}
+
+func countBindings(m nat.PortMap) int {
+	n := 0
+	for _, b := range m {
+		n += len(b)
+	}
+	return n
+}
+
+var conflictHostPortRe = regexp.MustCompile(`(?:Bind for|listen (?:tcp|udp)[46]?|bind:?)[^\n]*?:(\d+)\b`)
+
+// dropConflictingBinding returns a copy of bindings without the host port named in a Docker
+// "port is already allocated" error, plus a description of what was dropped. If the error does
+// not name a port, every binding is dropped (the pre-existing behaviour) and reported as such.
+func dropConflictingBinding(bindings nat.PortMap, errMsg string) (nat.PortMap, []string) {
+	out := make(nat.PortMap, len(bindings))
+	var dropped []string
+	if m := conflictHostPortRe.FindStringSubmatch(errMsg); m != nil {
+		for port, bs := range bindings {
+			for _, b := range bs {
+				if b.HostPort == m[1] {
+					dropped = append(dropped, fmt.Sprintf("%s:%s->%s", b.HostIP, b.HostPort, port))
+					continue
+				}
+				out[port] = append(out[port], b)
+			}
+		}
+		if len(dropped) > 0 {
+			return out, dropped
+		}
+	}
+	for port, bs := range bindings {
+		for _, b := range bs {
+			dropped = append(dropped, fmt.Sprintf("%s:%s->%s", b.HostIP, b.HostPort, port))
+		}
+	}
+	return nat.PortMap{}, dropped
+}

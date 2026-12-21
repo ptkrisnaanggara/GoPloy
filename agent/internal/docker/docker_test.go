@@ -1,0 +1,381 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/client"
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+)
+
+func TestResolveContainerNilClient(t *testing.T) {
+	c := &Client{cli: nil}
+	ctx := context.Background()
+
+	name := "goploy-app-goploy-demo-hello"
+	resolved := c.ResolveContainer(ctx, name)
+	if resolved != name {
+		t.Fatalf("expected %s, got %s", name, resolved)
+	}
+
+	all := c.ResolveAllContainers(ctx, name)
+	if len(all) != 1 || all[0] != name {
+		t.Fatalf("expected [%s], got %v", name, all)
+	}
+
+	if empty := c.ResolveAllContainers(ctx, ""); empty != nil {
+		t.Fatalf("expected nil for empty name, got %v", empty)
+	}
+}
+
+func TestExtractServiceSlug(t *testing.T) {
+	cases := []struct {
+		name     string
+		fallback string
+		want     string
+	}{
+		{"/goploy-app-web-api-9c7028d1", "", "web-api"},
+		{"goploy-app-web-api-preview", "", "web-api"},
+		{"goploy-app-web-api-latest", "", "web-api"},
+		{"/goploy-app-simple", "", "simple"},
+		{"/goploy-app-ignored-12345678", "explicit-slug", "explicit-slug"},
+	}
+	for _, tc := range cases {
+		if got := extractServiceSlug(tc.name, tc.fallback); got != tc.want {
+			t.Errorf("extractServiceSlug(%q, %q) = %q, want %q", tc.name, tc.fallback, got, tc.want)
+		}
+	}
+}
+
+func TestStreamChunkWriterAndNilClientPaths(t *testing.T) {
+	var collected strings.Builder
+	w := &streamChunkWriter{onChunk: func(chunk string) { collected.WriteString(chunk) }}
+	n, err := w.Write([]byte("hello "))
+	if err != nil || n != 6 {
+		t.Fatalf("write failed: n=%d err=%v", n, err)
+	}
+	_, _ = w.Write([]byte("world"))
+	if collected.String() != "hello world" {
+		t.Fatalf("got %q want %q", collected.String(), "hello world")
+	}
+
+	// Nil receiver / nil cli safety checks
+	var nilClient *Client
+	if got := nilClient.GetCachedTelemetry(); got != nil {
+		t.Fatalf("expected nil telemetry for nil client")
+	}
+	if got, err := nilClient.UpdateCachedTelemetry(context.Background()); got != nil || err != nil {
+		t.Fatalf("expected nil,nil for nil client UpdateCachedTelemetry")
+	}
+
+	c := &Client{cli: nil}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close with nil cli should succeed: %v", err)
+	}
+	if code, err := c.ExecStream(context.Background(), "c1", "echo hi", nil); code != 1 || err == nil {
+		t.Fatalf("expected ExecStream error with nil cli, got code=%d err=%v", code, err)
+	}
+	if got, err := c.CollectContainersTelemetry(context.Background()); got != nil || err != nil {
+		t.Fatalf("expected nil,nil telemetry for nil cli")
+	}
+
+	// GetCachedTelemetry returns a copy
+	c.cachedTelemetry = []*goployv1.ContainerTelemetry{{ContainerId: "c1", ServiceSlug: "svc"}}
+	snap := c.GetCachedTelemetry()
+	if len(snap) != 1 || snap[0].GetContainerId() != "c1" {
+		t.Fatalf("unexpected cached telemetry: %+v", snap)
+	}
+	snap[0] = &goployv1.ContainerTelemetry{ContainerId: "mutated"}
+	if c.GetCachedTelemetry()[0].GetContainerId() != "c1" {
+		t.Fatalf("cached telemetry slice should be copied")
+	}
+}
+
+func newTestDockerClient(t *testing.T, containers []types.Container) (*Client, *[]string, *sync.Mutex) {
+	t.Helper()
+	var mu sync.Mutex
+	var actions []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_ = json.NewEncoder(w).Encode(containers)
+			return
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json"):
+			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/json"), "/")
+			target := parts[len(parts)-1]
+			for _, cont := range containers {
+				for _, n := range cont.Names {
+					if strings.TrimPrefix(n, "/") == target || cont.ID == target {
+						_ = json.NewEncoder(w).Encode(types.ContainerJSON{
+							ContainerJSONBase: &types.ContainerJSONBase{
+								ID:   cont.ID,
+								Name: n,
+							},
+							Config: &container.Config{Labels: cont.Labels},
+						})
+						return
+					}
+				}
+			}
+			http.Error(w, `{"message":"No such container"}`, http.StatusNotFound)
+			return
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restart"):
+			mu.Lock()
+			actions = append(actions, "restart:"+r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/logs"):
+			mu.Lock()
+			actions = append(actions, "logs:"+r.URL.Path)
+			mu.Unlock()
+			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/logs"), "/")
+			target := parts[len(parts)-1]
+			if target != "goploy-traefik" {
+				http.Error(w, `{"message":"No such container"}`, http.StatusNotFound)
+				return
+			}
+			line := []byte("2026-04-12T10:00:00.000000000Z {\"RequestHost\":\"api.example.com\",\"RequestMethod\":\"GET\",\"RequestPath\":\"/health\",\"DownstreamStatus\":200,\"Duration\":1500000,\"RouterName\":\"my-api-secure@file\"}\n")
+			var frame bytes.Buffer
+			header := make([]byte, 8)
+			header[0] = 1 // stdout
+			binary.BigEndian.PutUint32(header[4:], uint32(len(line)))
+			frame.Write(header)
+			frame.Write(line)
+			w.Header().Set("Content-Type", "application/vnd.docker.raw-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(frame.Bytes())
+			return
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/stop"):
+			mu.Lock()
+			actions = append(actions, "stop:"+r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/containers/"):
+			mu.Lock()
+			actions = append(actions, "remove:"+r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cli, err := client.NewClientWithOpts(
+		client.WithHost(srv.URL),
+		client.WithVersion("1.45"),
+	)
+	if err != nil {
+		t.Fatalf("failed to create test docker client: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	return &Client{
+		cli:         cli,
+		prevMetrics: make(map[string]containerMetricSample),
+	}, &actions, &mu
+}
+
+func TestResolveAllContainers_NeverMatchesForeignContainerByBareSlug(t *testing.T) {
+	containers := []types.Container{
+		{
+			ID:      "foreign-vw-001",
+			Names:   []string{"/vaultwarden"},
+			State:   "running",
+			Created: 200,
+		},
+	}
+
+	c, actions, mu := newTestDockerClient(t, containers)
+	ctx := context.Background()
+
+	if got := c.ResolveAllContainers(ctx, "vaultwarden"); len(got) != 0 {
+		t.Fatalf("expected no match for foreign container 'vaultwarden', got %v", got)
+	}
+	if got := c.ResolveAllContainers(ctx, "goploy-app-vaultwarden"); len(got) != 0 {
+		t.Fatalf("expected no match for 'goploy-app-vaultwarden' against foreign 'vaultwarden', got %v", got)
+	}
+	if got := c.ResolveAllContainers(ctx, "goploy-app-vaultwarden-a1b2c3d4"); len(got) != 0 {
+		t.Fatalf("expected no fallback match against foreign 'vaultwarden', got %v", got)
+	}
+
+	// Deleting service "vaultwarden" must never stop or remove the foreign container.
+	if err := c.ContainerAction(ctx, "vaultwarden", "remove"); err != nil {
+		t.Fatalf("ContainerAction(remove) returned unexpected error: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*actions) != 0 {
+		t.Fatalf("expected zero docker stop/remove calls against foreign container, got %v", *actions)
+	}
+}
+
+func TestResolveAllContainers_MatchesOnlyGoPloyManagedContainers(t *testing.T) {
+	containers := []types.Container{
+		{
+			ID:      "foreign-vw-001",
+			Names:   []string{"/vaultwarden"},
+			State:   "running",
+			Created: 500,
+		},
+		{
+			ID:      "goploy-vw-rev",
+			Names:   []string{"/goploy-app-vaultwarden-a1b2c3d4"},
+			State:   "running",
+			Created: 300,
+		},
+		{
+			ID:      "goploy-vw-legacy",
+			Names:   []string{"/goploy-app-vaultwarden"},
+			State:   "exited",
+			Created: 200,
+		},
+		{
+			ID:      "goploy-vw-labeled",
+			Names:   []string{"/custom-labeled-name"},
+			Labels:  map[string]string{"goploy.service.name": "vaultwarden", "goploy.service.id": "srv_vw"},
+			State:   "running",
+			Created: 400,
+		},
+	}
+
+	c, _, _ := newTestDockerClient(t, containers)
+	ctx := context.Background()
+
+	got := c.ResolveAllContainers(ctx, "vaultwarden")
+	if len(got) != 3 {
+		t.Fatalf("expected 3 GoPloy-managed containers, got %v", got)
+	}
+	for _, name := range got {
+		if name == "vaultwarden" {
+			t.Fatalf("foreign container 'vaultwarden' must never be matched: %v", got)
+		}
+	}
+
+	// ResolveContainer must not direct-inspect and return the foreign container either.
+	resolved := c.ResolveContainer(ctx, "vaultwarden")
+	if resolved == "vaultwarden" {
+		t.Fatalf("ResolveContainer must not return foreign container 'vaultwarden'")
+	}
+	if resolved != "custom-labeled-name" {
+		t.Fatalf("expected newest running GoPloy container 'custom-labeled-name', got %q", resolved)
+	}
+}
+
+func TestResolveContainer_AllowsGoPloySystemContainers(t *testing.T) {
+	containers := []types.Container{
+		{
+			ID:      "traefik-001",
+			Names:   []string{"/goploy-traefik"},
+			State:   "running",
+			Created: 300,
+		},
+		{
+			ID:      "foreign-001",
+			Names:   []string{"/vaultwarden"},
+			State:   "running",
+			Created: 300,
+		},
+	}
+
+	c, actions, mu := newTestDockerClient(t, containers)
+	ctx := context.Background()
+
+	if got := c.ResolveContainer(ctx, "goploy-traefik"); got != "goploy-traefik" {
+		t.Fatalf("expected ResolveContainer('goploy-traefik') to return 'goploy-traefik', got %q", got)
+	}
+
+	logs, err := c.Logs(ctx, "goploy-traefik", 100)
+	if err != nil {
+		t.Fatalf("expected Logs('goploy-traefik') to succeed, got error: %v", err)
+	}
+	if !strings.Contains(logs, `"RouterName":"my-api-secure@file"`) {
+		t.Fatalf("expected Traefik access log JSON in output, got %q", logs)
+	}
+
+	if err := c.ContainerAction(ctx, "goploy-traefik", "restart"); err != nil {
+		t.Fatalf("expected ContainerAction('goploy-traefik', 'restart') to succeed, got error: %v", err)
+	}
+
+	// Foreign containers must still never be resolved directly.
+	if got := c.ResolveContainer(ctx, "vaultwarden"); got == "vaultwarden" {
+		t.Fatalf("expected foreign container 'vaultwarden' not to resolve directly")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	foundRestart := false
+	for _, a := range *actions {
+		if strings.Contains(a, "restart:") && strings.Contains(a, "/containers/goploy-traefik/restart") {
+			foundRestart = true
+		}
+	}
+	if !foundRestart {
+		t.Fatalf("expected restart call against /containers/goploy-traefik/restart, got %v", *actions)
+	}
+}
+
+func TestComposeServiceContainers(t *testing.T) {
+	mk := func(name, project, service string) types.Container {
+		return types.Container{Names: []string{"/" + name}, Labels: map[string]string{"com.docker.compose.project": project, "com.docker.compose.service": service}}
+	}
+	all := []types.Container{
+		mk("goploy-app-s-app-1", "goploy-app-s", "app"),
+		mk("goploy-app-s-pgbouncer-1", "goploy-app-s", "pgbouncer"),
+		mk("goploy-app-other-app-1", "goploy-app-other", "app"),
+	}
+	got := ComposeServiceContainers(all, "goploy-app-s", "app")
+	if len(got) != 1 || got[0] != "goploy-app-s-app-1" {
+		t.Fatalf("got %v", got)
+	}
+	if got := ComposeServiceContainers(all, "goploy-app-s", "ghost"); len(got) != 0 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestContainerHealth(t *testing.T) {
+	cases := map[string]string{
+		"Up 3 minutes (unhealthy)":        "unhealthy",
+		"Up 3 minutes (healthy)":          "healthy",
+		"Up 5 seconds (health: starting)": "starting",
+		"Up 3 minutes":                    "",
+		"Restarting (1) 4 seconds ago":    "",
+	}
+	for in, want := range cases {
+		if got := containerHealth(in); got != want {
+			t.Errorf("containerHealth(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestComposeProjectSlug(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   string
+	}{
+		{"goploy compose project", map[string]string{"com.docker.compose.project": "goploy-app-my-stack"}, "my-stack"},
+		{"someone else's compose project", map[string]string{"com.docker.compose.project": "blog"}, ""},
+		{"no compose label", map[string]string{"goploy.service.name": "web"}, ""},
+		{"nil labels", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := composeProjectSlug(tc.labels); got != tc.want {
+			t.Errorf("%s: composeProjectSlug = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

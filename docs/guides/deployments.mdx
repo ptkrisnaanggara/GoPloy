@@ -1,0 +1,121 @@
+---
+title: "Deployments Guide"
+description: "Deploy from Git or a pre-built image, manage environment variables, and roll back safely."
+---
+
+## Deployment Workflows
+
+You can deploy a service from source in a Git repository, from a Compose stack, or from a pre-built image in a public or private registry.
+
+---
+
+## 1. Deploying from a Git Repository
+
+The agent clones the repository on the target node and builds the Dockerfile there.
+
+### Configuration Steps
+1. Navigate to your project in the GoPloy Console and click **New Service**.
+2. Select **Git Repository** as the deployment source.
+3. Configure the following parameters:
+   - **Repository URL**: Standard HTTPS Git URL (e.g., `https://github.com/org/repo.git`).
+   - **Target Branch**: Branch to track (e.g., `main` or `production`).
+   - **Dockerfile Path**: Relative path to the Dockerfile within the repository (default: `Dockerfile`).
+   - **Build Context**: Relative path for the Docker build context (default: `.`).
+   - **Private repositories**: Connect the GitHub App in **Settings → Git** and install it on the account or organization that owns the repository. GoPloy clones with a short-lived installation token; there is no personal access token or deploy key to attach.
+4. Click **Deploy Service**.
+
+### The Build Execution Process
+When a Git deployment is triggered:
+1. `goploy-agent` checks out the target repository and captures the exact commit hash and author metadata.
+2. The agent executes a localized Docker build with cache optimizations.
+3. The new container is named after the service and short commit hash (`goploy-app-<service>-<commit>`), so releases sit side by side until the health check passes.
+
+### Routing domains in a Compose stack
+Open **Service Settings → Domains & Routing → Add Domain** and pick the **Target Container** (a service from your compose file) and the **Target Port** for each domain. Two domains of one stack can point at different services, for example `app.example.com` to `app:3000` and `admin.example.com` to `worker:4000`. For a service with no `expose` or `ports` in the compose file, type the port it listens on. The service must be attached to `goploy-network`.
+
+A node installed with `--no-traefik` cannot route domains, so adding one there is refused (HTTP 409, code `no_ingress`) and the add button is disabled with the reason. Domains that were already there stay listed as **Not routed**. See [Managing Nodes](/guides/nodes).
+
+Domains created before targets existed keep their old behavior until you re-add them with a target. Adding or removing a domain updates Traefik without a redeploy. If a domain targets a service that was removed from the compose file, the next deploy fails with an error naming that service.
+
+---
+
+## 2. Deploying Pre-Built Container Images
+
+For teams with existing CI/CD pipelines (e.g., GitHub Actions building images and pushing to GHCR), deploying pre-built images provides the fastest and most reproducible workflow.
+
+### Using Public Registries
+Specify standard container image references:
+```text
+nginx:alpine
+redis:7-alpine
+ghcr.io/org/api:v1.2.0
+```
+
+### Using Private Registries (GHCR, Docker Hub, Quay, Harbor, …)
+To deploy from a private registry:
+1. Go to **Settings > Registries** in the GoPloy Console.
+2. Click **Add Registry** and select your provider:
+   - **GitHub Container Registry (`ghcr.io`)**: Provide your GitHub username and a token with `read:packages` scope.
+   - **Docker Hub (`docker.io`)**: Provide your Docker ID and Access Token.
+   - **Custom Registry**: Provide the registry URL, username, and password or token. Any registry that accepts username/password (or token) authentication works; cloud registries that need short-lived IAM credentials are not supported directly.
+3. In your service configuration, reference the full image name (`ghcr.io/your-org/private-service:v1.0.0`). GoPloy automatically injects the authenticated pull credentials during deployment.
+
+---
+
+## 3. Environment Variables & Secret Encryption
+
+Environment variables configure runtime behavior without altering container images:
+- **AES-256-GCM Encryption**: Environment variable values and registry credentials are encrypted at rest before being stored in SQLite.
+- **Dynamic Injection**: Variables are injected securely into the container runtime environment during container creation.
+- **Bulk Import**: Paste raw `.env` formatted content directly into the console editor to update multiple variables simultaneously.
+
+---
+
+## 4. Port Management & Dynamic Ingress
+
+GoPloy simplifies network routing through local Traefik dynamic provider integration:
+- **Internal Port**: Specify the port your application listens on inside the container (e.g., `3000` for Next.js, `8080` for Go/Java).
+- **Public Host Port (Optional)**: If you are running services that require direct TCP access (such as PostgreSQL on `:5432` or Redis on `:6379`), you can bind an explicit host port.
+- **Port Conflicts**: If a host port is already taken on the node, GoPloy drops only that binding and keeps the other published ports. The deploy log names the binding it dropped.
+- **Virtual Host Routing**: For HTTP/HTTPS web services, Traefik automatically routes incoming requests based on the configured domain names without needing host port conflicts.
+
+---
+
+## 5. Health Checks & Rollbacks
+
+Every deployment executes an automated verification routine:
+1. **Isolated Preview**: The new container starts on an internal port and generates a temporary dynamic preview route.
+2. **Probing**: The container's health check runs inside the container (an HTTP probe of your configured path, e.g. `/health`). Configure the path, interval and timeout in the service settings; without a health check path, a started container is treated as healthy.
+3. **Switchover**: Once the health check passes, the agent updates the Traefik route so the domain points at the new container.
+4. **Automatic Rollback**: If the new container fails health verification within the configurable timeout period, the preview container is terminated, the previous healthy container continues serving traffic, and the deployment is marked as `FAILED`.
+
+---
+
+## 6. Triggering Deployments from CI
+
+If the repository is connected through the GitHub App in **Settings → Git**, pushes to the tracked branch deploy automatically, and so do tags that match the service's tag pattern when its trigger is set to tags. A tag deploy records the tag on the deployment and leaves the service's configured branch alone. The GitHub App's webhook points at `/api/v1/webhooks/github` on your console domain; an app created by an older version that still points at `/api/webhooks/github` is corrected the next time repositories are synced. You can also trigger a deployment from any CI system with the REST API. Authenticate with the bearer token returned by `POST /api/v1/auth/login` — note this is a login session token, not a long-lived API key, so treat it like a password and expect to refresh it:
+
+```bash
+curl -X POST "https://console.yourdomain.com/api/v1/services/<SERVICE_ID>/deploy" \
+  -H "Authorization: Bearer <API_TOKEN>" \
+  -H "Content-Type: application/json"
+```
+
+### Example GitHub Actions Workflow
+```yaml
+name: Deploy to GoPloy
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger GoPloy Deployment
+        run: |
+          curl -X POST "${{ secrets.GOPLOY_SERVER_URL }}/api/v1/services/${{ secrets.GOPLOY_SERVICE_ID }}/deploy" \
+            -H "Authorization: Bearer ${{ secrets.GOPLOY_SESSION_TOKEN }}" \
+            -H "Content-Type: application/json"
+```
+

@@ -1,0 +1,99 @@
+---
+title: "Troubleshooting"
+description: "Fixes for the problems seen most often: nodes offline, enrollment failures, unhealthy services, port conflicts."
+---
+
+## Where to look first
+
+On any node:
+
+```bash
+docker ps --filter name=goploy
+docker logs --tail 100 goploy-agent
+```
+
+On the master, the server and console logs are in the same compose project:
+
+```bash
+cd /opt/goploy && docker compose logs -f server
+```
+
+## A node shows Offline
+
+The master marks a node offline after about 15 seconds without a heartbeat. Running containers on it keep serving.
+
+1. Check the agent is running: `docker ps --filter name=goploy-agent`.
+2. Read its log: `docker logs --tail 100 goploy-agent`.
+3. Check the node can reach the master on `50051` outbound.
+4. If the log says the certificate is rejected, the node was removed or its certificate expired. Re-enroll it: [Managing Nodes](/guides/nodes#re-enroll-a-node).
+
+## The agent loops with "CA fingerprint missing"
+
+The agent has no certificate and no fingerprint to enroll with.
+
+- **On an agent node:** run the install command from **Nodes → Add Node** again. It includes `--ca-fingerprint`.
+- **On the master after updating from an older install:** the agent should enroll itself from the bootstrap directory. Restart the stack (`cd /opt/goploy && docker compose up -d`) so the server writes the token first, and check that the server and agent share `/etc/goploy/traefik/dynamic`.
+
+## Enrollment fails
+
+- The token is single use and valid for an hour. Generate a new one.
+- A token created for one node cannot enroll another.
+- Repeated attempts from one address are rate limited. Wait a minute.
+- The fingerprint must come from the same master you connect to.
+
+## The agent install fails with "port 80/443 is already in use"
+
+Another proxy owns the ports. Stop it, or install the agent without Traefik: add `--no-traefik` to the install command. The node joins and deploys normally but does not route domains until you run `install.sh --enable-traefik` after the ports are free. Do not use `--skip-port-check` for this: Traefik would fail to bind right after. See [Managing Nodes](/guides/nodes).
+
+## A node shows "No ingress" or "Ingress down"
+
+- **No ingress**: the agent node was installed with `--no-traefik`. Run `curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | sudo bash -s -- --enable-traefik` when ports `80` and `443` are free.
+- **Ingress down**: `goploy-traefik` is not running. Check `docker logs goploy-traefik` on the node; a bind error on `:80` or `:443` means another process has the port (`sudo ss -ltnup | grep -E ':(80|443)\b'`).
+
+## A domain shows "Not routed" or cannot be added
+
+The service runs on a node without Traefik (**No ingress**), so GoPloy cannot route a domain there. Enable Traefik on the node (`curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | sudo bash -s -- --enable-traefik`), or route the hostname in the ingress that owns ports `80` and `443`. Domains that were added before stay listed and can be removed.
+
+## A service keeps restarting but looks healthy
+
+Check the service overview for an out-of-memory warning, or the audit log for `service_oom_killed`. The kernel kills a process that exceeds the memory limit and Docker restarts the container. Raise the limit in the service settings. See [Monitoring](/guides/monitoring).
+
+## Push or tag deploys do not start
+
+Open the GitHub App's **Advanced** tab on GitHub and check recent deliveries. A `404` means the webhook URL is wrong: it must end in `/api/v1/webhooks/github`. Apps created by an older version are corrected the next time repositories are synced (**Settings → Git**). `401 invalid signature` means the secret does not match; reconnect the app.
+
+## A service stays unhealthy
+
+When a node goes offline its services are marked unhealthy. They return to healthy on the first heartbeat that reports a running container for them. If one does not:
+
+1. Confirm the node is **Online**.
+2. Open the service and check the container is running and its health check passes.
+3. Check the health check path and port in the service settings.
+
+## A published port is not reachable
+
+If a host port is already in use on the node, the deploy log shows `host port conflict` and names the binding that was dropped. The other ports stay published. Free the port, or choose another host port, and redeploy.
+
+To see what is using a port: `sudo ss -ltnup | grep :<PORT>`.
+
+## The console cannot be reached after an update
+
+The console restarts during a master update and takes a minute or two. If it stays down, check `cd /opt/goploy && docker compose ps` and the server logs.
+
+## Removing a node fails with "agent is offline"
+
+Cleaning up a machine needs its agent online. Detach the node instead, then run `install.sh --uninstall` on the machine. See [Removing GoPloy](/guides/uninstall).
+
+## You forgot the admin password
+
+On the master, run:
+
+```bash
+goploy user reset-password admin@example.com
+```
+
+It asks for the new password twice (at least 8 characters), signs that account out everywhere, and records the reset in the audit log. Add `--generate` to get a random password printed once instead. The `goploy` command is installed by the installer; on a master installed before it existed, run the same thing directly:
+
+```bash
+docker exec -it goploy-server /app/goploy-server user reset-password admin@example.com
+```

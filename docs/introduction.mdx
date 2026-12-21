@@ -1,0 +1,72 @@
+---
+title: "Introduction"
+description: "A self-hosted deploy platform that turns your VPSes into one deploy target."
+---
+
+**GoPloy** is a self-hosted deploy platform. Push to GitHub and it builds
+your Dockerfile, health-checks the release and routes your domain over
+HTTPS — on your servers, under your control. It is open source under
+[Apache 2.0](https://github.com/ptkrisnaanggara/goploy/blob/main/LICENSE).
+
+GoPloy is early and actively developed (pre-1.0). Expect breaking changes
+between updates, and take a [snapshot](/guides/backups) before
+upgrading.
+
+## How it differs
+
+Most self-hosted PaaS tools manage servers over SSH: every agent node needs
+port 22 reachable and a private key stored on the master. GoPloy works the
+other way around.
+
+- **Agents dial out.** A small Go agent (`goploy-agent`) on each server
+  opens a persistent gRPC connection to the master and keeps it open.
+  Agent nodes accept no inbound management connections and can sit behind
+  NAT or a strict firewall. The connection uses mutual TLS: each agent
+  proves itself with a certificate issued by the master's own CA, and
+  pins that CA's fingerprint so it cannot be pointed at an imposter.
+  See [Architecture](/architecture#agent-security).
+- **No database to operate.** All state lives in an embedded SQLite
+  database (WAL mode) on the master. There is no PostgreSQL, Redis or
+  message broker to run alongside the master, and backups are
+  single-file snapshots.
+- **Local routing per node.** Every node runs Traefik, which watches a
+  local directory of route files the agent writes. Deploys and rollbacks
+  take effect on that node without depending on the master being
+  reachable at request time.
+
+## Components
+
+| Component | What it does |
+| :--- | :--- |
+| `goploy-server` | Go master: REST API (`:8080`), gRPC server for agents (`:50051`), SQLite state, scheduler |
+| `goploy-agent` | Go agent on every node: talks to the local Docker engine, writes Traefik routes, streams logs and metrics |
+| `goploy-console` | Next.js operator interface (`:3000`), proxies `/api/v1` to the server |
+
+## What you can do with it
+
+- Deploy from a Git repository, a Dockerfile, a Compose stack or a
+  pre-built image, including private registries
+- Health-checked releases with automatic rollback
+- Automatic HTTPS via Traefik and Let's Encrypt
+- Live build and runtime logs, node metrics and an audit log
+- Encrypted environment variables, cron jobs, background workers
+- Databases as services, with scheduled snapshots to S3-compatible storage
+- Deployment alerts to Discord, Slack or Telegram; roles, invites, passkeys
+  and 2FA for the people operating it
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install the master and deploy your first application.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    How the master, agents and Traefik routing fit together.
+  </Card>
+  <Card title="Deployments" icon="server" href="/guides/deployments">
+    Git, images, environment variables, health checks and rollbacks.
+  </Card>
+  <Card title="Limitations" icon="compass" href="/limitations">
+    The honest trade-offs, so you can judge the fit.
+  </Card>
+</CardGroup>

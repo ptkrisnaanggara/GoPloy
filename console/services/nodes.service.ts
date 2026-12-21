@@ -1,0 +1,191 @@
+import { withDeployDrain } from "@/lib/drain"
+import {
+  DEFAULT_NODE_REMOVAL,
+  nodeRemovalQuery,
+  type NodeRemovalOptions,
+} from "@/lib/node-removal"
+import {
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiPut,
+  type ApiNode,
+} from "@/lib/api"
+import { adaptNode, sortNodes } from "@/lib/adapters"
+import { startOta } from "@/services/settings.service"
+import type { ClusterNode } from "@/types/platform"
+
+export interface RawNodeMetric {
+  timestamp: string
+  cpu: number
+  memory: number
+  memoryPercent?: number
+  networkRx: number
+  networkTx: number
+  disk: number
+  diskPercent?: number
+  diskRead?: number
+  diskWrite?: number
+  swapUsedMb?: number
+  swapTotalMb?: number
+}
+
+export interface NodeMetricPoint {
+  time: string
+  cpu: number
+  memoryPercent: number
+  memoryUsedMb: number
+  memoryLimitMb: number
+  networkRxKbps: number
+  networkTxKbps: number
+  diskPercent: number
+  diskReadKbps: number
+  diskWriteKbps: number
+  swapPercent: number
+}
+
+export async function getNodes(): Promise<ClusterNode[]> {
+  const data = await apiGet<ApiNode[]>("/nodes")
+  // The backend doesn't guarantee a stable order, so sort here once: the
+  // master always leads, the rest follow alphabetically by name. Every
+  // screen that lists nodes goes through this function, so none of them
+  // have to re-sort (or risk sorting by something that changes every poll).
+  return sortNodes(data.map(adaptNode))
+}
+
+export async function getNode(id: string): Promise<ClusterNode> {
+  const data = await apiGet<ApiNode>(`/nodes/${id}`)
+  return adaptNode(data)
+}
+
+export async function updateNode(
+  id: string,
+  updates: Partial<ClusterNode>
+): Promise<ClusterNode> {
+  const payload: Record<string, unknown> = {}
+  if (updates.name !== undefined) payload.name = updates.name
+  if (updates.status !== undefined) payload.status = updates.status
+  if (updates.role !== undefined) payload.role = updates.role
+  if (updates.ipAddress !== undefined) payload.ipAddress = updates.ipAddress
+  if (updates.publicIp !== undefined) payload.publicIp = updates.publicIp
+  if (updates.location) {
+    payload.location = {
+      country: updates.location.name,
+      countryCode: updates.location.code,
+      latitude: updates.location.lat,
+      longitude: updates.location.lng,
+    }
+  }
+
+  const data = await apiPatch<ApiNode>(`/nodes/${id}`, payload)
+  return adaptNode(data)
+}
+
+export async function deleteNode(
+  id: string,
+  options: NodeRemovalOptions = DEFAULT_NODE_REMOVAL
+): Promise<void> {
+  await apiDelete(`/nodes/${id}${nodeRemovalQuery(options)}`)
+}
+
+export async function generateEnrollToken(): Promise<{
+  token: string
+  caFingerprint: string
+}> {
+  const data = await apiPost<{ token: string; ca_fingerprint: string }>(
+    "/nodes/enroll-token"
+  )
+  return { token: data.token, caFingerprint: data.ca_fingerprint }
+}
+
+/** Updates one node to the head of main through the checked update; progress is at /system/ota. */
+export async function restartNodeAgent(id: string): Promise<void> {
+  await startOta([id])
+}
+
+export async function upgradeNodeTraefik(
+  id: string
+): Promise<{ success: boolean; message: string }> {
+  return withDeployDrain((force) =>
+    apiPost<{ success: boolean; message: string }>(
+      `/nodes/${id}/traefik/upgrade${force ? "?force=true" : ""}`,
+      {}
+    )
+  )
+}
+
+export interface PruneNodeDiskResult {
+  spaceReclaimedBytes: number
+  imagesDeleted: number
+  buildCacheDeletedBytes: number
+}
+
+export async function pruneNodeDisk(id: string): Promise<PruneNodeDiskResult> {
+  return apiPost<PruneNodeDiskResult>(`/nodes/${id}/prune`, {})
+}
+
+export async function getNodeMetrics(
+  nodeId: string,
+  range = "1h",
+  nodeMemoryMb = 8192
+): Promise<NodeMetricPoint[]> {
+  const res = await apiGet<RawNodeMetric[]>(
+    `/metrics?nodeId=${encodeURIComponent(nodeId)}&range=${range}`
+  )
+
+  if (!Array.isArray(res) || res.length === 0) {
+    return []
+  }
+
+  return res.map((p) => {
+    const memoryUsedMb = p.memory ?? 0
+    const memoryLimitMb = nodeMemoryMb || 8192
+    const memoryPercent =
+      p.memoryPercent ??
+      Math.min(100, Math.round((memoryUsedMb / memoryLimitMb) * 100))
+
+    const swapUsed = p.swapUsedMb ?? 0
+    const swapTotal = p.swapTotalMb ?? 2048
+    const swapPercent =
+      swapTotal > 0
+        ? Math.min(100, Math.round((swapUsed / swapTotal) * 100))
+        : 0
+
+    return {
+      time: p.timestamp,
+      cpu: Math.min(100, Math.max(0, p.cpu ?? 0)),
+      memoryPercent,
+      memoryUsedMb,
+      memoryLimitMb,
+      networkRxKbps: p.networkRx ?? 0,
+      networkTxKbps: p.networkTx ?? 0,
+      diskPercent: Math.min(100, Math.max(0, p.diskPercent ?? p.disk ?? 0)),
+      diskReadKbps: p.diskRead ?? 0,
+      diskWriteKbps: p.diskWrite ?? 0,
+      swapPercent,
+    }
+  })
+}
+
+/** Leave latitude and longitude out to change only the label. */
+export interface NodeLocationInput {
+  latitude?: number
+  longitude?: number
+  city?: string
+}
+
+/** Places a node on the map. Admin only. */
+export async function setNodeLocation(
+  id: string,
+  location: NodeLocationInput
+): Promise<ClusterNode> {
+  const updated = await apiPut<ApiNode>(`/nodes/${id}/location`, location)
+  return adaptNode(updated)
+}
+
+/** Takes a node off the map. Admin only. */
+export async function clearNodeLocation(id: string): Promise<ClusterNode> {
+  const updated = await apiDelete<ApiNode>(`/nodes/${id}/location`)
+  return adaptNode(updated)
+}

@@ -1,0 +1,359 @@
+package deploy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ptkrisnaanggara/goploy/agent/internal/docker"
+	"github.com/ptkrisnaanggara/goploy/agent/internal/traefik"
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+)
+
+// ComposeCommandRunner executes `docker compose <args...>` inside dir and streams combined output lines.
+type ComposeCommandRunner func(ctx context.Context, dir string, args []string, onLine func(string)) error
+
+func defaultComposeProbe(ctx context.Context, bin string, args ...string) error {
+	return exec.CommandContext(ctx, bin, args...).Run()
+}
+
+// resolveComposeCommand locates an available Docker Compose CLI, preferring the
+// `docker compose` v2 plugin and falling back to standalone `docker-compose`.
+func resolveComposeCommand(
+	ctx context.Context,
+	lookPath func(string) (string, error),
+	probe func(context.Context, string, ...string) error,
+) (string, []string, error) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if probe == nil {
+		probe = defaultComposeProbe
+	}
+
+	if dockerBin, err := lookPath("docker"); err == nil && dockerBin != "" {
+		if probeErr := probe(ctx, dockerBin, "compose", "version"); probeErr == nil {
+			return dockerBin, []string{"compose"}, nil
+		}
+	}
+
+	if standaloneBin, err := lookPath("docker-compose"); err == nil && standaloneBin != "" {
+		return standaloneBin, nil, nil
+	}
+
+	return "", nil, fmt.Errorf("docker compose plugin is not installed (missing docker-cli-compose) and standalone docker-compose binary was not found; install docker-cli-compose or docker-compose on the agent host/image")
+}
+
+func defaultComposeRunner(ctx context.Context, dir string, args []string, onLine func(string)) error {
+	bin, prefixArgs, err := resolveComposeCommand(ctx, exec.LookPath, defaultComposeProbe)
+	if err != nil {
+		return err
+	}
+	cmdArgs := append(append([]string(nil), prefixArgs...), args...)
+	cmd := exec.CommandContext(ctx, bin, cmdArgs...)
+	cmd.Dir = dir
+
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return err
+	}
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line != "" && onLine != nil {
+				onLine(line)
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	<-readDone
+	_ = pr.Close()
+	return waitErr
+}
+
+const goployNetwork = "goploy-network"
+
+func composeBaseDir() string {
+	if custom := strings.TrimSpace(os.Getenv("GOPLOY_COMPOSE_DIR")); custom != "" {
+		return custom
+	}
+	return filepath.Join(os.TempDir(), "goploy-compose")
+}
+
+// ComposeProjectName returns the Docker Compose project name GoPloy uses for a service.
+func ComposeProjectName(serviceNameOrContainer string) string {
+	return composeProjectName(serviceNameOrContainer)
+}
+
+func composeProjectName(serviceNameOrContainer string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(serviceNameOrContainer), "/")
+	if strings.HasPrefix(clean, "goploy-app-") {
+		clean = strings.TrimPrefix(clean, "goploy-app-")
+	}
+	sanitized := traefik.SanitizeName(clean)
+	if sanitized == "" {
+		sanitized = "app"
+	}
+	return "goploy-app-" + sanitized
+}
+
+func formatDotEnvContent(envVars map[string]string) string {
+	keys := make([]string, 0, len(envVars))
+	for k := range envVars {
+		if strings.HasPrefix(k, "_GOPLOY_") {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var b strings.Builder
+	for _, k := range keys {
+		v := envVars[k]
+		if strings.ContainsAny(v, " \t\n\r\"'$#") {
+			escaped := strings.ReplaceAll(v, `\`, `\\`)
+			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+			escaped = strings.ReplaceAll(escaped, "\n", `\n`)
+			b.WriteString(fmt.Sprintf("%s=\"%s\"\n", k, escaped))
+		} else {
+			b.WriteString(fmt.Sprintf("%s=%s\n", k, v))
+		}
+	}
+	return b.String()
+}
+
+func (e *Executor) executeComposeDeploy(
+	ctx context.Context,
+	req *goployv1.DeployRequest,
+	serviceName string,
+	composeContent string,
+	sendLog func(step, msg string, isError bool),
+) error {
+	projectName := composeProjectName(serviceName)
+	projectDir := filepath.Join(composeBaseDir(), projectName)
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		return fmt.Errorf("failed to create compose project directory: %w", err)
+	}
+
+	composePath := filepath.Join(projectDir, "compose.yml")
+	if err := os.WriteFile(composePath, []byte(composeContent), 0o644); err != nil {
+		return fmt.Errorf("failed to write compose file: %w", err)
+	}
+
+	envPath := filepath.Join(projectDir, ".env")
+	envContent := formatDotEnvContent(req.GetEnvVars())
+	if err := os.WriteFile(envPath, []byte(envContent), 0o600); err != nil {
+		return fmt.Errorf("failed to write compose .env file: %w", err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	runner := e.composeRunner
+	if runner == nil {
+		runner = defaultComposeRunner
+	}
+
+	// With a repository the stack is built from the checked-out source and the repository's own
+	// compose file wins over the stored one, which stays on disk for stop/start/remove.
+	upFile, upDir, build := composePath, projectDir, false
+	if repoURL := normalizeRepoURL(req.GetRepository()); repoURL != "" {
+		srcDir := filepath.Join(projectDir, "src")
+		if _, err := syncComposeRepo(ctx, repoURL, req.GetBranch(), req.GetCommitHash(), srcDir, sendLog); err != nil {
+			return fmt.Errorf("git repository checkout failed: %w", err)
+		}
+		repoFile, err := findComposeFile(srcDir, req.GetDockerfile())
+		switch {
+		case err == nil:
+			content, readErr := os.ReadFile(repoFile)
+			if readErr != nil {
+				return fmt.Errorf("failed to read compose file from repository: %w", readErr)
+			}
+			if err := os.WriteFile(composePath, content, 0o644); err != nil {
+				return fmt.Errorf("failed to write compose file: %w", err)
+			}
+			upFile, upDir = repoFile, filepath.Dir(repoFile)
+			sendLog("Build", fmt.Sprintf("Using %s from the repository", strings.TrimPrefix(repoFile, srcDir+string(filepath.Separator))), false)
+		case strings.TrimSpace(req.GetDockerfile()) != "":
+			sendLog("Build", err.Error(), true)
+			return err
+		default:
+			// No compose file committed: run the stored one against the checkout.
+			upFile, upDir = composePath, srcDir
+			sendLog("Build", "No compose file in the repository, using the stored compose file", false)
+		}
+		build = true
+	}
+
+	sendLog("Deploy", fmt.Sprintf("Deploying Docker Compose stack %s...", projectName), false)
+	args := []string{"-p", projectName, "-f", upFile, "--env-file", envPath, "up", "-d", "--remove-orphans"}
+	if build {
+		args = append(args, "--build")
+	}
+	if err := runner(ctx, upDir, args, func(line string) {
+		sendLog("Deploy", line, false)
+	}); err != nil {
+		sendLog("Deploy", fmt.Sprintf("Docker Compose deployment failed: %v", err), true)
+		return fmt.Errorf("docker compose up failed: %w", err)
+	}
+
+	dynamicDir := os.Getenv("GOPLOY_TRAEFIK_DYNAMIC_DIR")
+	if dynamicDir == "" {
+		dynamicDir = "/etc/goploy/traefik/dynamic"
+	}
+	if msg := req.GetEnvVars()["_GOPLOY_DOMAIN_ROUTES_ERROR"]; msg != "" {
+		sendLog("Routing", msg, true)
+		return fmt.Errorf("compose domain routing failed: %s", msg)
+	}
+	// Per-domain compose targets (one route per target service and port).
+	if raw := strings.TrimSpace(req.GetEnvVars()["_GOPLOY_DOMAIN_ROUTES"]); raw != "" {
+		var routes []traefik.ComposeRoute
+		if err := json.Unmarshal([]byte(raw), &routes); err != nil {
+			sendLog("Routing", fmt.Sprintf("Invalid domain routes: %v", err), true)
+			return fmt.Errorf("invalid _GOPLOY_DOMAIN_ROUTES: %w", err)
+		}
+		resolve := func(service string) []string {
+			if service == "" || e.dockerCli == nil {
+				return nil
+			}
+			all, err := e.dockerCli.ListContainers(ctx, false)
+			if err != nil {
+				return nil
+			}
+			return docker.ComposeServiceContainers(all, projectName, service)
+		}
+		// Traefik only sits on goploy-network. A service with networks of its own is not on it,
+		// so attach every route target before the route is written.
+		if err := e.attachRouteTargets(ctx, routes, projectName, sendLog); err != nil {
+			return err
+		}
+		maintenance := req.GetEnvVars()["GOPLOY_MAINTENANCE_MODE"] == "true"
+		if err := traefik.WriteComposeRoutes(dynamicDir, serviceName, projectName, routes, maintenance, resolve); err != nil {
+			sendLog("Routing", fmt.Sprintf("Domain routing failed: %v", err), true)
+			return fmt.Errorf("compose domain routing failed: %w", err)
+		}
+	} else if len(req.GetDomains()) > 0 {
+		targetPort := 80
+		if len(req.GetPorts()) > 0 && req.GetPorts()[0] > 0 {
+			targetPort = int(req.GetPorts()[0])
+		}
+		hasCustomDomain := false
+		for _, d := range req.GetDomains() {
+			if !traefik.IsWildcardDomain(d) {
+				hasCustomDomain = true
+				break
+			}
+		}
+		_ = traefik.WriteDynamicConfig(dynamicDir, traefik.RouteConfig{
+			ServiceName:     serviceName,
+			ConfigName:      serviceName,
+			ContainerName:   projectName,
+			Domains:         req.GetDomains(),
+			TargetPort:      targetPort,
+			EnableTLS:       hasCustomDomain,
+			Network:         "goploy-network",
+			MaintenanceMode: req.GetEnvVars()["GOPLOY_MAINTENANCE_MODE"] == "true",
+		})
+	}
+
+	sendLog("Live", fmt.Sprintf("Compose stack %s is live and running!", projectName), false)
+	return nil
+}
+
+// attachRouteTargets connects each container a domain route points at to goploy-network, so
+// Traefik can reach it even when the compose file defines networks of its own. Containers
+// already on the network are left alone.
+func (e *Executor) attachRouteTargets(ctx context.Context, routes []traefik.ComposeRoute, projectName string, sendLog func(step, msg string, isError bool)) error {
+	if e.dockerCli == nil {
+		return nil
+	}
+	all, err := e.dockerCli.ListContainers(ctx, false)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, route := range routes {
+		if route.TargetService == "" || len(route.Domains) == 0 {
+			continue
+		}
+		for _, c := range all {
+			if c.Labels["com.docker.compose.project"] != projectName || c.Labels["com.docker.compose.service"] != route.TargetService || len(c.Names) == 0 {
+				continue
+			}
+			name := strings.TrimPrefix(c.Names[0], "/")
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if c.NetworkSettings != nil {
+				if _, ok := c.NetworkSettings.Networks[goployNetwork]; ok {
+					continue
+				}
+			}
+			if err := e.dockerCli.NetworkConnect(ctx, goployNetwork, name, nil); err != nil && !strings.Contains(err.Error(), "already exists") {
+				sendLog("Routing", fmt.Sprintf("Could not attach %s to %s: %v", name, goployNetwork, err), true)
+				return fmt.Errorf("attach %s to %s: %w", name, goployNetwork, err)
+			}
+			sendLog("Routing", fmt.Sprintf("Attached %s to %s so the ingress can reach it", name, goployNetwork), false)
+		}
+	}
+	return nil
+}
+
+// ExecuteComposeAction executes lifecycle actions (stop, start, restart, remove/delete)
+// on a Docker Compose-backed service if a persisted compose project exists on disk.
+func ExecuteComposeAction(ctx context.Context, serviceOrContainer, action string) (bool, error) {
+	return ExecuteComposeActionWithRunner(ctx, serviceOrContainer, action, defaultComposeRunner)
+}
+
+// ExecuteComposeActionWithRunner is the testable entry point for compose project lifecycle actions.
+func ExecuteComposeActionWithRunner(ctx context.Context, serviceOrContainer, action string, runner ComposeCommandRunner) (bool, error) {
+	projectName := composeProjectName(serviceOrContainer)
+	projectDir := filepath.Join(composeBaseDir(), projectName)
+	composePath := filepath.Join(projectDir, "compose.yml")
+	if _, err := os.Stat(composePath); err != nil {
+		return false, nil
+	}
+
+	if runner == nil {
+		runner = defaultComposeRunner
+	}
+
+	baseArgs := []string{"-p", projectName, "-f", composePath}
+	envPath := filepath.Join(projectDir, ".env")
+	if _, err := os.Stat(envPath); err == nil {
+		baseArgs = append(baseArgs, "--env-file", envPath)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "stop":
+		return true, runner(ctx, projectDir, append(baseArgs, "stop"), nil)
+	case "start":
+		return true, runner(ctx, projectDir, append(baseArgs, "start"), nil)
+	case "restart":
+		return true, runner(ctx, projectDir, append(baseArgs, "restart"), nil)
+	case "remove", "delete":
+		err := runner(ctx, projectDir, append(baseArgs, "down", "--remove-orphans"), nil)
+		_ = os.RemoveAll(projectDir)
+		return true, err
+	default:
+		return false, nil
+	}
+}

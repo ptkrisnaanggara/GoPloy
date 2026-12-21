@@ -1,0 +1,808 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+	"github.com/ptkrisnaanggara/goploy/internal/store/db"
+	"gopkg.in/yaml.v3"
+)
+
+// TraefikConfigFile represents metadata of a Traefik dynamic configuration file on disk.
+type TraefikConfigFile struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	UpdatedAt string `json:"updatedAt"`
+	IsCustom  bool   `json:"isCustom"`
+	Type      string `json:"type"`
+}
+
+// TraefikConfigFileContent includes the complete text content of a Traefik configuration file.
+type TraefikConfigFileContent struct {
+	TraefikConfigFile
+	Content string `json:"content"`
+}
+
+// SaveTraefikFileRequest holds updated YAML/TOML/JSON text to write to a Traefik configuration file.
+type SaveTraefikFileRequest struct {
+	Content string `json:"content"`
+}
+
+// isValidTraefikFilename checks for safe file names and valid configuration file extensions (.yml, .yaml, .toml, .json).
+func isValidTraefikFilename(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") && !strings.HasSuffix(lower, ".toml") && !strings.HasSuffix(lower, ".json") {
+		return false
+	}
+	for _, ch := range name {
+		if !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_' && ch != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// getTraefikFileType determines the file type string based on filename extension.
+func getTraefikFileType(name string) string {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") {
+		return "yaml"
+	}
+	if strings.HasSuffix(lower, ".toml") {
+		return "toml"
+	}
+	if strings.HasSuffix(lower, ".json") {
+		return "json"
+	}
+	return "yaml"
+}
+
+// getAssignedConsoleDomain returns the production custom domain configured for the console.
+func getAssignedConsoleDomain(ctx context.Context, orch *orchestrator.Orchestrator) string {
+	ds, err := orch.Queries().GetSetting(ctx, "domain_settings")
+	if err != nil || ds.Value == "" {
+		return ""
+	}
+	var parsed struct {
+		Domain string `json:"domain"`
+	}
+	if err := json.Unmarshal([]byte(ds.Value), &parsed); err != nil {
+		return ""
+	}
+	d := cleanDomain(parsed.Domain)
+	if !isValidDomain(d) || d == "localhost" || d == "127.0.0.1" {
+		return ""
+	}
+	return d
+}
+
+// generateConsoleTraefikYaml generates dynamic Traefik routing configuration for GoPloy Console.
+// When domain is empty, it returns baseline service definitions with no routers, meaning
+// Traefik will return 404 Not Found for any HTTP/HTTPS host, and console is only accessible
+// directly via port 3000.
+func generateConsoleTraefikYaml(domain string) string {
+	d := strings.TrimSpace(domain)
+	if d == "" {
+		return `# Dynamic configuration for GoPloy Console reverse proxy
+# Physical host location: /etc/goploy/traefik/goploy.yml
+# No custom domain assigned. Console is only accessible via direct port 3000.
+# HTTP/HTTPS requests on ports 80/443 for unassigned domains will return 404 Not Found.
+http:
+  services:
+    goploy-server:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-server:8080"
+    goploy-console:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-console:3000"
+`
+	}
+	return fmt.Sprintf(`# Dynamic configuration for GoPloy Console reverse proxy
+# Host-routed for domain: %s
+http:
+  routers:
+    # Terminal WebSocket PTY stream direct to backend
+    goploy-terminal-secure:
+      rule: "Host(%s) && PathPrefix(`+"`"+`/api/v1/services/`+"`"+`) && PathRegexp(`+"`"+`/api/v1/services/[^/]+/terminal`+"`"+`)"
+      entryPoints:
+        - websecure
+      priority: 110
+      tls:
+        certResolver: letsencrypt
+      service: goploy-server
+
+    goploy-terminal:
+      rule: "Host(%s) && PathPrefix(`+"`"+`/api/v1/services/`+"`"+`) && PathRegexp(`+"`"+`/api/v1/services/[^/]+/terminal`+"`"+`)"
+      entryPoints:
+        - web
+      priority: 110
+      service: goploy-server
+
+    # HTTPS: Console served on websecure
+    goploy-console-secure:
+      rule: "Host(%s)"
+      entryPoints:
+        - websecure
+      priority: 100
+      tls:
+        certResolver: letsencrypt
+      service: goploy-console
+
+    # HTTP to HTTPS redirect
+    goploy-console-redirect:
+      rule: "Host(%s)"
+      entryPoints:
+        - web
+      priority: 100
+      middlewares:
+        - goploy-redirect-ssl
+      service: goploy-console
+
+  middlewares:
+    goploy-redirect-ssl:
+      redirectScheme:
+        scheme: https
+        permanent: true
+
+  services:
+    goploy-server:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-server:8080"
+    goploy-console:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-console:3000"
+`, d, "`"+d+"`", "`"+d+"`", "`"+d+"`", "`"+d+"`")
+}
+
+// SyncConsoleTraefikConfig synchronizes /etc/goploy/traefik/goploy.yml on disk
+// according to the current domain_settings in the database.
+func SyncConsoleTraefikConfig(ctx context.Context, orch *orchestrator.Orchestrator) error {
+	domain := getAssignedConsoleDomain(ctx, orch)
+	content := generateConsoleTraefikYaml(domain)
+
+	traefikDir := "/etc/goploy/traefik"
+	if fi, err := os.Stat(traefikDir); err == nil && fi.IsDir() {
+		_ = os.WriteFile(filepath.Join(traefikDir, "goploy.yml"), []byte(content), 0644)
+	}
+
+	dynamicDir := filepath.Join(traefikDir, "dynamic")
+	if fi, err := os.Stat(dynamicDir); err == nil && fi.IsDir() {
+		_ = os.WriteFile(filepath.Join(dynamicDir, "goploy.yml"), []byte(content), 0644)
+	}
+
+	return nil
+}
+
+func defaultTraefikStaticConfig() string {
+	return `global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+accessLog:
+  format: json
+
+api:
+  dashboard: false
+
+providers:
+  docker:
+    exposedByDefault: false
+    network: goploy-network
+    watch: true
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
+
+entryPoints:
+  web:
+    address: ":80"
+  websecure:
+    address: ":443"
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: "admin@goploy.local"
+      storage: "/acme.json"
+      httpChallenge:
+        entryPoint: web
+`
+}
+
+// reconcileTraefikAccessLogYAML ensures a Traefik static YAML config emits unbuffered JSON
+// access logs to container stdout (no bufferingSize, no default local filePath) while preserving
+// all other configuration blocks. Returns (updatedContent, changed, err).
+func reconcileTraefikAccessLogYAML(content string) (string, bool, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		return content, false, err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return content, false, nil
+	}
+
+	root := doc.Content[0]
+	changed := false
+
+	var accessLogVal *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "accessLog" {
+			accessLogVal = root.Content[i+1]
+			break
+		}
+	}
+
+	if accessLogVal == nil || accessLogVal.Kind != yaml.MappingNode {
+		newVal := &yaml.Node{
+			Kind: yaml.MappingNode,
+			Content: []*yaml.Node{
+				{Kind: yaml.ScalarNode, Value: "format"},
+				{Kind: yaml.ScalarNode, Value: "json"},
+			},
+		}
+		if accessLogVal == nil {
+			root.Content = append(root.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "accessLog"},
+				newVal,
+			)
+		} else {
+			*accessLogVal = *newVal
+		}
+		changed = true
+	} else {
+		newPairs := make([]*yaml.Node, 0, len(accessLogVal.Content)+2)
+		hasJSONFormat := false
+		for i := 0; i+1 < len(accessLogVal.Content); i += 2 {
+			k := accessLogVal.Content[i]
+			v := accessLogVal.Content[i+1]
+			switch k.Value {
+			case "bufferingSize":
+				// Always strip bufferingSize so single requests flush immediately.
+				changed = true
+				continue
+			case "filePath":
+				// Strip default GoPloy/Traefik filePath so logs emit to stdout and work across upgraded clusters.
+				trimmed := strings.TrimSpace(v.Value)
+				if trimmed == "/etc/goploy/traefik/access.log" || trimmed == "/var/log/traefik/access.log" {
+					changed = true
+					continue
+				}
+				newPairs = append(newPairs, k, v)
+			case "format":
+				if strings.ToLower(strings.TrimSpace(v.Value)) != "json" {
+					v.Value = "json"
+					changed = true
+				}
+				hasJSONFormat = true
+				newPairs = append(newPairs, k, v)
+			default:
+				newPairs = append(newPairs, k, v)
+			}
+		}
+		if !hasJSONFormat {
+			newPairs = append(newPairs,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "format"},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "json"},
+			)
+			changed = true
+		}
+		accessLogVal.Content = newPairs
+	}
+
+	if !changed {
+		return content, false, nil
+	}
+
+	var buf strings.Builder
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		_ = enc.Close()
+		return content, false, err
+	}
+	_ = enc.Close()
+	return buf.String(), true, nil
+}
+
+// EnsureTraefikAccessLogConfig reconciles /etc/goploy/traefik/traefik.yml on upgraded clusters
+// so Traefik outputs unbuffered JSON access logs to stdout, and schedules a goploy-traefik restart
+// via the leader node agent when changes are written.
+func EnsureTraefikAccessLogConfig(ctx context.Context, orch *orchestrator.Orchestrator) error {
+	_, err := EnsureTraefikAccessLogConfigAt(ctx, orch, "/etc/goploy/traefik/traefik.yml")
+	return err
+}
+
+// EnsureTraefikAccessLogConfigAt reconciles the Traefik static config file at staticPath and
+// triggers or schedules a goploy-traefik container restart on the leader node if the file changed.
+func EnsureTraefikAccessLogConfigAt(ctx context.Context, orch *orchestrator.Orchestrator, staticPath string) (bool, error) {
+	raw, err := os.ReadFile(staticPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	updated, changed, err := reconcileTraefikAccessLogYAML(string(raw))
+	if err != nil || !changed {
+		return false, err
+	}
+
+	if err := os.WriteFile(staticPath, []byte(updated), 0o644); err != nil {
+		return false, err
+	}
+
+	if orch != nil {
+		scheduleTraefikRestartOnLeader(ctx, orch)
+	}
+	return true, nil
+}
+
+func findLeaderNodeID(ctx context.Context, orch *orchestrator.Orchestrator) string {
+	nodes, err := orch.Queries().ListNodes(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, n := range nodes {
+		if n.Role == "leader" {
+			return n.ID
+		}
+	}
+	if len(nodes) > 0 {
+		return nodes[0].ID
+	}
+	return ""
+}
+
+func scheduleTraefikRestartOnLeader(ctx context.Context, orch *orchestrator.Orchestrator) {
+	leaderID := findLeaderNodeID(ctx, orch)
+	if leaderID != "" && orch.GetAgentSession(leaderID) != nil {
+		restartCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_ = orch.DispatchContainerAction(restartCtx, leaderID, "goploy-traefik", "restart")
+		return
+	}
+
+	// Leader agent may connect shortly after control-plane startup; poll briefly until connected.
+	go func() {
+		deadline := time.NewTimer(2 * time.Minute)
+		ticker := time.NewTicker(2 * time.Second)
+		defer deadline.Stop()
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-deadline.C:
+				return
+			case <-ticker.C:
+				lid := findLeaderNodeID(ctx, orch)
+				if lid != "" && orch.GetAgentSession(lid) != nil {
+					restartCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					_ = orch.DispatchContainerAction(restartCtx, lid, "goploy-traefik", "restart")
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+}
+
+func loadNodeTraefikFiles(ctx context.Context, orch *orchestrator.Orchestrator, nodeID string) (map[string]TraefikConfigFileContent, error) {
+	key := fmt.Sprintf("node_traefik_files_%s", nodeID)
+	files := make(map[string]TraefikConfigFileContent)
+
+	// 1. Load stored files from DB settings if present
+	setting, err := orch.Queries().GetSetting(ctx, key)
+	if err == nil && setting.Value != "" {
+		var stored map[string]TraefikConfigFileContent
+		if err := json.Unmarshal([]byte(setting.Value), &stored); err == nil {
+			for k, f := range stored {
+				// Purge legacy fake template files if they weren't explicitly customized by user
+				if !f.IsCustom {
+					if k == "security-headers.yml" || k == "ratelimit.yml" || k == "goploy-console.yml" {
+						continue
+					}
+				}
+				files[k] = f
+			}
+		}
+	}
+
+	// 2. Ensure static traefik.yml is loaded as root static configuration
+	staticPath := "/etc/goploy/traefik/traefik.yml"
+	var staticContent string
+	var staticSize int64
+	staticModTime := time.Now().UTC().Format(time.RFC3339)
+
+	if fi, err := os.Stat(staticPath); err == nil && !fi.IsDir() {
+		if b, err := os.ReadFile(staticPath); err == nil {
+			staticContent = string(b)
+			staticSize = fi.Size()
+			staticModTime = fi.ModTime().UTC().Format(time.RFC3339)
+		}
+	}
+
+	if staticContent == "" {
+		if existing, exists := files["traefik.yml"]; exists && existing.Content != "" {
+			staticContent = existing.Content
+			staticSize = int64(len(staticContent))
+			staticModTime = existing.UpdatedAt
+		} else {
+			staticContent = defaultTraefikStaticConfig()
+			staticSize = int64(len(staticContent))
+		}
+	}
+
+	isStaticCustom := false
+	if existing, exists := files["traefik.yml"]; exists {
+		isStaticCustom = existing.IsCustom
+	}
+	files["traefik.yml"] = TraefikConfigFileContent{
+		TraefikConfigFile: TraefikConfigFile{
+			Name:      "traefik.yml",
+			Path:      staticPath,
+			Size:      staticSize,
+			UpdatedAt: staticModTime,
+			IsCustom:  isStaticCustom,
+			Type:      "yaml",
+		},
+		Content: staticContent,
+	}
+
+	// 3. Scan physical dynamic files on disk if directory exists (/etc/goploy/traefik/dynamic)
+	dynamicDir := "/etc/goploy/traefik/dynamic"
+	if entries, err := os.ReadDir(dynamicDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			filename := entry.Name()
+			if !isValidTraefikFilename(filename) || filename == "traefik.yml" {
+				continue
+			}
+			fullPath := filepath.Join(dynamicDir, filename)
+			fi, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			contentBytes, err := os.ReadFile(fullPath)
+			if err != nil {
+				continue
+			}
+			// Only include if not already present or refresh content from disk
+			if existing, exists := files[filename]; !exists || !existing.IsCustom {
+				files[filename] = TraefikConfigFileContent{
+					TraefikConfigFile: TraefikConfigFile{
+						Name:      filename,
+						Path:      fullPath,
+						Size:      fi.Size(),
+						UpdatedAt: fi.ModTime().UTC().Format(time.RFC3339),
+						IsCustom:  true,
+						Type:      getTraefikFileType(filename),
+					},
+					Content: string(contentBytes),
+				}
+			}
+		}
+	}
+
+	// 4. goploy.yml appears IF AND ONLY IF console is assigned to a domain
+	assignedDomain := getAssignedConsoleDomain(ctx, orch)
+	if assignedDomain != "" {
+		if existing, exists := files["goploy.yml"]; !exists || !existing.IsCustom {
+			content := generateConsoleTraefikYaml(assignedDomain)
+			files["goploy.yml"] = TraefikConfigFileContent{
+				TraefikConfigFile: TraefikConfigFile{
+					Name:      "goploy.yml",
+					Path:      "/etc/goploy/traefik/dynamic/goploy.yml",
+					Size:      int64(len(content)),
+					UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+					IsCustom:  false,
+					Type:      "yaml",
+				},
+				Content: content,
+			}
+		}
+	} else {
+		if existing, exists := files["goploy.yml"]; exists && !existing.IsCustom {
+			delete(files, "goploy.yml")
+		}
+	}
+
+	// Persist sanitized/updated state back to DB settings
+	valBytes, err := json.Marshal(files)
+	if err == nil {
+		_, _ = orch.Queries().SetSetting(ctx, db.SetSettingParams{
+			Key:   key,
+			Value: string(valBytes),
+		})
+	}
+
+	return files, nil
+}
+
+func saveNodeTraefikFiles(ctx context.Context, orch *orchestrator.Orchestrator, nodeID string, files map[string]TraefikConfigFileContent) error {
+	key := fmt.Sprintf("node_traefik_files_%s", nodeID)
+	valBytes, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	_, err = orch.Queries().SetSetting(ctx, db.SetSettingParams{
+		Key:   key,
+		Value: string(valBytes),
+	})
+	return err
+}
+
+func handleListNodeTraefikFiles(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		_, err := orch.Queries().GetNodeByID(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				RespondError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		filesMap, err := loadNodeTraefikFiles(r.Context(), orch, id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		list := make([]TraefikConfigFile, 0, len(filesMap))
+		for _, f := range filesMap {
+			list = append(list, f.TraefikConfigFile)
+		}
+
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Name == "traefik.yml" {
+				return true
+			}
+			if list[j].Name == "traefik.yml" {
+				return false
+			}
+			return list[i].Name < list[j].Name
+		})
+
+		RespondJSON(w, http.StatusOK, list)
+	}
+}
+
+func handleGetNodeTraefikFile(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		filename := chi.URLParam(r, "filename")
+
+		if !isValidTraefikFilename(filename) {
+			RespondError(w, http.StatusBadRequest, "invalid filename")
+			return
+		}
+
+		_, err := orch.Queries().GetNodeByID(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				RespondError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		filesMap, err := loadNodeTraefikFiles(r.Context(), orch, id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		file, exists := filesMap[filename]
+		if !exists {
+			RespondError(w, http.StatusNotFound, "file not found")
+			return
+		}
+
+		RespondJSON(w, http.StatusOK, file)
+	}
+}
+
+func handleSaveNodeTraefikFile(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		filename := chi.URLParam(r, "filename")
+
+		if !isValidTraefikFilename(filename) {
+			RespondError(w, http.StatusBadRequest, "invalid filename")
+			return
+		}
+
+		node, err := orch.Queries().GetNodeByID(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				RespondError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		var req SaveTraefikFileRequest
+		if err := DecodeJSON(r, &req); err != nil {
+			RespondError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+
+		if len(req.Content) > 512*1024 {
+			RespondError(w, http.StatusBadRequest, "file size exceeds maximum allowed limit (512KB)")
+			return
+		}
+
+		filesMap, err := loadNodeTraefikFiles(r.Context(), orch, id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		isCustom := true
+		if existing, exists := filesMap[filename]; exists {
+			isCustom = existing.IsCustom
+		}
+		if filename == "traefik.yml" {
+			isCustom = true
+		}
+
+		filePath := fmt.Sprintf("/etc/goploy/traefik/dynamic/%s", filename)
+		if filename == "traefik.yml" {
+			filePath = "/etc/goploy/traefik/traefik.yml"
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		fileItem := TraefikConfigFileContent{
+			TraefikConfigFile: TraefikConfigFile{
+				Name:      filename,
+				Path:      filePath,
+				Size:      int64(len(req.Content)),
+				UpdatedAt: now,
+				IsCustom:  isCustom,
+				Type:      getTraefikFileType(filename),
+			},
+			Content: req.Content,
+		}
+
+		filesMap[filename] = fileItem
+		if err := saveNodeTraefikFiles(r.Context(), orch, id, filesMap); err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		// Also persist physically to disk if directories exist
+		if filename == "traefik.yml" {
+			traefikDir := "/etc/goploy/traefik"
+			if fi, err := os.Stat(traefikDir); err == nil && fi.IsDir() {
+				_ = os.WriteFile(filepath.Join(traefikDir, "traefik.yml"), []byte(req.Content), 0644)
+			}
+		} else {
+			if filename == "goploy.yml" {
+				traefikDir := "/etc/goploy/traefik"
+				if fi, err := os.Stat(traefikDir); err == nil && fi.IsDir() {
+					_ = os.WriteFile(filepath.Join(traefikDir, "goploy.yml"), []byte(req.Content), 0644)
+				}
+			}
+			dynamicDir := "/etc/goploy/traefik/dynamic"
+			if fi, err := os.Stat(dynamicDir); err == nil && fi.IsDir() {
+				targetFilePath := filepath.Join(dynamicDir, filename)
+				_ = os.WriteFile(targetFilePath, []byte(req.Content), 0644)
+			}
+		}
+
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "save_node_traefik_file",
+			TargetType: "node",
+			TargetID:   id,
+			TargetName: node.Name,
+			Metadata: map[string]interface{}{
+				"filename": filename,
+				"size":     len(req.Content),
+				"node_id":  id,
+			},
+		})
+
+		RespondJSON(w, http.StatusOK, fileItem)
+	}
+}
+
+func handleDeleteNodeTraefikFile(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		filename := chi.URLParam(r, "filename")
+
+		if !isValidTraefikFilename(filename) {
+			RespondError(w, http.StatusBadRequest, "invalid filename")
+			return
+		}
+
+		if filename == "traefik.yml" {
+			RespondError(w, http.StatusBadRequest, "primary static configuration file (traefik.yml) cannot be deleted")
+			return
+		}
+
+		node, err := orch.Queries().GetNodeByID(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				RespondError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		filesMap, err := loadNodeTraefikFiles(r.Context(), orch, id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		if _, exists := filesMap[filename]; !exists {
+			RespondError(w, http.StatusNotFound, "file not found")
+			return
+		}
+
+		delete(filesMap, filename)
+		if err := saveNodeTraefikFiles(r.Context(), orch, id, filesMap); err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		// Also remove physically from disk if exists
+		dynamicDir := "/etc/goploy/traefik/dynamic"
+		filePath := filepath.Join(dynamicDir, filename)
+		_ = os.Remove(filePath)
+		if filename == "goploy.yml" {
+			_ = os.Remove("/etc/goploy/traefik/goploy.yml")
+			// Reset to default configuration according to current domain assignment
+			_ = SyncConsoleTraefikConfig(r.Context(), orch)
+		}
+
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "delete_node_traefik_file",
+			TargetType: "node",
+			TargetID:   id,
+			TargetName: node.Name,
+			Metadata: map[string]interface{}{
+				"filename": filename,
+				"node_id":  id,
+			},
+		})
+
+		RespondJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"name":    filename,
+		})
+	}
+}

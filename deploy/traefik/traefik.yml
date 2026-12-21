@@ -1,0 +1,39 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+log:
+  level: INFO
+
+accessLog:
+  format: json
+
+api:
+  dashboard: false
+  insecure: false
+
+ping:
+  entryPoint: web
+
+entryPoints:
+  web:
+    address: ":80"
+
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: admin@goploy.local
+      storage: /acme.json
+      httpChallenge:
+        entryPoint: web
+
+providers:
+  file:
+    directory: "/etc/traefik/dynamic"
+    watch: true

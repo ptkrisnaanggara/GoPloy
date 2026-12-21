@@ -1,0 +1,320 @@
+package orchestrator
+
+import (
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+)
+
+func normalizeTelemetryKey(raw string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "/"))
+}
+
+// extractSlugCandidatesFromContainerName derives possible service slugs from a Docker
+// container name such as "/goploy-app-my-svc-9c7028d1" or "goploy-app-my-svc-9c7028d1-r0".
+func extractSlugCandidatesFromContainerName(name string) []string {
+	clean := normalizeTelemetryKey(name)
+	if !strings.HasPrefix(clean, "goploy-app-") {
+		return nil
+	}
+	rest := strings.TrimPrefix(clean, "goploy-app-")
+	if rest == "" {
+		return nil
+	}
+	out := []string{rest}
+
+	// Strip optional replica suffix "-r<digits>"
+	if idx := strings.LastIndex(rest, "-r"); idx > 0 {
+		suffix := rest[idx+2:]
+		allDigits := len(suffix) > 0
+		for _, ch := range suffix {
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			rest = rest[:idx]
+			out = append(out, rest)
+		}
+	}
+
+	// Strip trailing revision hash / tag suffix ("-9c7028d1", "-live", "-latest", "-preview")
+	if idx := strings.LastIndex(rest, "-"); idx > 0 {
+		tail := rest[idx+1:]
+		isHex := len(tail) >= 7
+		if isHex {
+			for _, ch := range tail {
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+					isHex = false
+					break
+				}
+			}
+		}
+		if isHex || tail == "live" || tail == "latest" || tail == "preview" {
+			out = append(out, rest[:idx])
+		}
+	}
+	return out
+}
+
+// ServiceTelemetryPoint represents a single metric snapshot of container CPU, RAM, Network, and Disk I/O.
+type ServiceTelemetryPoint struct {
+	Timestamp      time.Time `json:"timestamp"`
+	CPUPercent     float64   `json:"cpuPercent"`
+	MemoryUsedMB   int64     `json:"memoryUsedMb"`
+	MemoryLimitMB  int64     `json:"memoryLimitMb"`
+	NetworkRxKBps  float64   `json:"networkRxKbps"`
+	NetworkTxKBps  float64   `json:"networkTxKbps"`
+	DiskReadBytes  int64     `json:"diskReadBytes"`
+	DiskWriteBytes int64     `json:"diskWriteBytes"`
+	// State and Health are the Docker container state and health status, empty from older agents.
+	State  string `json:"state,omitempty"`
+	Health string `json:"health,omitempty"`
+}
+
+// ContainerRuntime is what Docker inspect says about one container: how often it was restarted and
+// how its last run ended. ExitCode, FinishedAt and OOMKilled describe that last exit and are zero
+// until the container has exited once.
+type ContainerRuntime struct {
+	Name         string    `json:"name"`
+	State        string    `json:"state,omitempty"`
+	Health       string    `json:"health,omitempty"`
+	RestartCount int       `json:"restartCount"`
+	ExitCode     int       `json:"exitCode"`
+	StartedAt    string    `json:"startedAt,omitempty"`
+	FinishedAt   string    `json:"finishedAt,omitempty"`
+	OOMKilled    bool      `json:"oomKilled"`
+	seen         time.Time `json:"-"`
+}
+
+// Troubled reports a container that is restarting or failing its health check.
+func (p ServiceTelemetryPoint) Troubled() bool {
+	return p.State == "restarting" || p.Health == "unhealthy"
+}
+
+// TelemetryStore caches real-time container metrics and a rolling window of history for dashboard charts.
+type TelemetryStore struct {
+	mu      sync.RWMutex
+	latest  map[string]ServiceTelemetryPoint
+	history map[string][]ServiceTelemetryPoint
+	// runtime holds the latest ContainerRuntime of every container of a service, by service key and
+	// container name. A service with several containers (Compose, replicas) needs all of them: latest
+	// keeps only one sample per key.
+	runtime map[string]map[string]ContainerRuntime
+}
+
+// NewTelemetryStore constructs an initialized TelemetryStore.
+func NewTelemetryStore() *TelemetryStore {
+	return &TelemetryStore{
+		latest:  make(map[string]ServiceTelemetryPoint),
+		history: make(map[string][]ServiceTelemetryPoint),
+		runtime: make(map[string]map[string]ContainerRuntime),
+	}
+}
+
+// RecordContainerSamples ingests container metrics, updating the latest point and appending to rolling history.
+func (t *TelemetryStore) RecordContainerSamples(containers []*goployv1.ContainerTelemetry) {
+	if len(containers) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := time.Now().UTC()
+	for _, c := range containers {
+		pt := ServiceTelemetryPoint{
+			Timestamp:      now,
+			CPUPercent:     c.GetCpuPercent(),
+			MemoryUsedMB:   c.GetMemoryUsedMb(),
+			MemoryLimitMB:  c.GetMemoryLimitMb(),
+			NetworkRxKBps:  c.GetNetworkRxKbps(),
+			NetworkTxKBps:  c.GetNetworkTxKbps(),
+			DiskReadBytes:  c.GetDiskReadBytes(),
+			DiskWriteBytes: c.GetDiskWriteBytes(),
+			State:          c.GetState(),
+			Health:         c.GetHealth(),
+		}
+
+		keys := make(map[string]struct{})
+		if k := normalizeTelemetryKey(c.GetServiceId()); k != "" {
+			keys[k] = struct{}{}
+		}
+		if k := normalizeTelemetryKey(c.GetServiceSlug()); k != "" {
+			keys[k] = struct{}{}
+		}
+		if k := normalizeTelemetryKey(c.GetName()); k != "" {
+			keys[k] = struct{}{}
+			for _, cand := range extractSlugCandidatesFromContainerName(k) {
+				if cand != "" {
+					keys[cand] = struct{}{}
+				}
+			}
+		}
+
+		rt := ContainerRuntime{
+			Name:         strings.TrimPrefix(c.GetName(), "/"),
+			State:        c.GetState(),
+			Health:       c.GetHealth(),
+			RestartCount: int(c.GetRestartCount()),
+			ExitCode:     int(c.GetExitCode()),
+			StartedAt:    c.GetStartedAt(),
+			FinishedAt:   c.GetFinishedAt(),
+			OOMKilled:    c.GetOomKilled(),
+			seen:         now,
+		}
+
+		for k := range keys {
+			if rt.Name != "" {
+				byName := t.runtime[k]
+				if byName == nil {
+					byName = make(map[string]ContainerRuntime)
+					t.runtime[k] = byName
+				}
+				for name, old := range byName {
+					if now.Sub(old.seen) > TelemetryFreshness {
+						delete(byName, name) // a replaced container must not linger
+					}
+				}
+				byName[rt.Name] = rt
+			}
+			// With several replicas, a troubled one is not hidden by a healthy one in the same batch.
+			if prev, ok := t.latest[k]; ok && prev.Timestamp.Equal(now) && prev.Troubled() && !pt.Troubled() {
+				pt.State, pt.Health = prev.State, prev.Health
+			}
+			t.latest[k] = pt
+			if c.GetState() == "restarting" {
+				// No stats while restarting: keep zeros out of the charts.
+				continue
+			}
+			hist := t.history[k]
+			hist = append(hist, pt)
+			if len(hist) > 300 {
+				hist = hist[len(hist)-300:]
+			}
+			t.history[k] = hist
+		}
+	}
+}
+
+// GetLatest retrieves the most recently sampled telemetry point for a service,
+// matching by serviceID, serviceSlug, or goploy-app-<slug> container name (case-insensitive).
+func (t *TelemetryStore) GetLatest(serviceID, serviceSlug string) (ServiceTelemetryPoint, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	if idKey := normalizeTelemetryKey(serviceID); idKey != "" {
+		if pt, ok := t.latest[idKey]; ok {
+			return pt, true
+		}
+	}
+	if slugKey := normalizeTelemetryKey(serviceSlug); slugKey != "" {
+		if pt, ok := t.latest[slugKey]; ok {
+			return pt, true
+		}
+		containerExact := "goploy-app-" + slugKey
+		if pt, ok := t.latest[containerExact]; ok {
+			return pt, true
+		}
+		containerPrefix := containerExact + "-"
+		var best ServiceTelemetryPoint
+		found := false
+		for k, pt := range t.latest {
+			if strings.HasPrefix(k, containerPrefix) {
+				if !found || pt.Timestamp.After(best.Timestamp) {
+					best = pt
+					found = true
+				}
+			}
+		}
+		if found {
+			return best, true
+		}
+	}
+	return ServiceTelemetryPoint{}, false
+}
+
+// GetContainerRuntimes returns the containers of a service that reported within TelemetryFreshness,
+// by name, matching on service id or slug.
+func (t *TelemetryStore) GetContainerRuntimes(serviceID, serviceSlug string) []ContainerRuntime {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	for _, key := range []string{normalizeTelemetryKey(serviceID), normalizeTelemetryKey(serviceSlug)} {
+		var out []ContainerRuntime
+		for _, rt := range t.runtime[key] {
+			if time.Since(rt.seen) <= TelemetryFreshness {
+				out = append(out, rt)
+			}
+		}
+		if len(out) > 0 {
+			sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+			return out
+		}
+	}
+	return nil
+}
+
+// GetHistory returns up to 300 historic metric points for a service.
+func (t *TelemetryStore) GetHistory(serviceID, serviceSlug string) []ServiceTelemetryPoint {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	lookup := func(key string) []ServiceTelemetryPoint {
+		if key == "" {
+			return nil
+		}
+		if hist, ok := t.history[key]; ok && len(hist) > 0 {
+			res := make([]ServiceTelemetryPoint, len(hist))
+			copy(res, hist)
+			return res
+		}
+		return nil
+	}
+
+	if hist := lookup(normalizeTelemetryKey(serviceID)); hist != nil {
+		return hist
+	}
+	if slugKey := normalizeTelemetryKey(serviceSlug); slugKey != "" {
+		if hist := lookup(slugKey); hist != nil {
+			return hist
+		}
+		containerExact := "goploy-app-" + slugKey
+		if hist := lookup(containerExact); hist != nil {
+			return hist
+		}
+		containerPrefix := containerExact + "-"
+		var best []ServiceTelemetryPoint
+		for k, hist := range t.history {
+			if strings.HasPrefix(k, containerPrefix) && len(hist) > len(best) {
+				best = hist
+			}
+		}
+		if len(best) > 0 {
+			res := make([]ServiceTelemetryPoint, len(best))
+			copy(res, best)
+			return res
+		}
+	}
+	return nil
+}
+
+// PruneStale purges telemetry series that have not received any sample in olderThan duration.
+func (t *TelemetryStore) PruneStale(olderThan time.Duration) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cutoff := time.Now().UTC().Add(-olderThan)
+	pruned := 0
+	for k, pt := range t.latest {
+		if pt.Timestamp.Before(cutoff) {
+			delete(t.latest, k)
+			delete(t.history, k)
+			delete(t.runtime, k)
+			pruned++
+		}
+	}
+	return pruned
+}

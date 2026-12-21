@@ -1,0 +1,16 @@
+# Dynamic routing configuration for GoPloy Console Dashboard
+# Physical host location: /etc/goploy/traefik/goploy.yml
+# When no custom domain is configured in Settings -> Domain,
+# console is only accessible directly via port 3000.
+# Unassigned domains requesting port 80/443 will receive HTTP 404 Not Found.
+http:
+  services:
+    goploy-server:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-server:8080"
+    goploy-console:
+      loadBalancer:
+        servers:
+          - url: "http://goploy-console:3000"
+

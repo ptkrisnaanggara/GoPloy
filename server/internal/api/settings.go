@@ -1,0 +1,1161 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+	"github.com/ptkrisnaanggara/goploy/internal/security"
+	"github.com/ptkrisnaanggara/goploy/internal/store/db"
+)
+
+var domainRegex = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
+
+// lookupDomainIPs resolves A/AAAA records for domain verification (overridable in tests).
+var lookupDomainIPs = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+func isPublicIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsUnspecified()
+}
+
+func isNonLoopbackIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	return !ip.IsLoopback() && !ip.IsUnspecified()
+}
+
+func isPrivateOrLoopbackIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+var (
+	dashedIPv4Regex = regexp.MustCompile(`(?:^|[.-])(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$`)
+	dottedIPv4Regex = regexp.MustCompile(`(?:^|\.)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$`)
+)
+
+// extractWildcardDNSIP extracts the IPv4 address embedded in an sslip.io or nip.io hostname.
+func extractWildcardDNSIP(domain string) string {
+	d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "*.")
+	base := ""
+	switch {
+	case strings.HasSuffix(d, ".sslip.io"):
+		base = strings.TrimSuffix(d, ".sslip.io")
+	case strings.HasSuffix(d, ".nip.io"):
+		base = strings.TrimSuffix(d, ".nip.io")
+	default:
+		return ""
+	}
+	if m := dashedIPv4Regex.FindStringSubmatch(base); len(m) == 5 {
+		cand := fmt.Sprintf("%s.%s.%s.%s", m[1], m[2], m[3], m[4])
+		if ip := net.ParseIP(cand); ip != nil && ip.To4() != nil {
+			return ip.String()
+		}
+	}
+	if m := dottedIPv4Regex.FindStringSubmatch(base); len(m) == 2 {
+		if ip := net.ParseIP(m[1]); ip != nil && ip.To4() != nil {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func clusterNodesHavePublicIP(nodes []db.Node) bool {
+	for _, n := range nodes {
+		if isPublicIP(n.PublicIp) || isPublicIP(n.IpAddress) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveExpectedNodeIP selects the expected IP for DNS verification from cluster nodes:
+// 1. Online leader with a public IP
+// 2. Any online node with a public IP
+// 3. Offline leader or other node with a public IP
+// 4. Online leader / online node / any node with a non-loopback private IP
+// 5. Fallback to 127.0.0.1 only when no node has a non-loopback IP.
+func resolveExpectedNodeIP(nodes []db.Node) string {
+	pickPublic := func(candidates []db.Node) string {
+		for _, n := range candidates {
+			if pub := strings.TrimSpace(n.PublicIp); pub != "" && isPublicIP(pub) {
+				return pub
+			}
+			if priv := strings.TrimSpace(n.IpAddress); priv != "" && isPublicIP(priv) {
+				return priv
+			}
+		}
+		return ""
+	}
+	pickNonLoopback := func(candidates []db.Node) string {
+		for _, n := range candidates {
+			if pub := strings.TrimSpace(n.PublicIp); pub != "" && isNonLoopbackIP(pub) {
+				return pub
+			}
+		}
+		for _, n := range candidates {
+			if priv := strings.TrimSpace(n.IpAddress); priv != "" && isNonLoopbackIP(priv) {
+				return priv
+			}
+		}
+		return ""
+	}
+
+	var onlineLeaders, onlineNodes, offlineLeaders []db.Node
+	for _, n := range nodes {
+		isOnline := strings.EqualFold(strings.TrimSpace(n.Status), "online")
+		isLeader := strings.EqualFold(strings.TrimSpace(n.Role), "leader")
+		if isOnline {
+			onlineNodes = append(onlineNodes, n)
+			if isLeader {
+				onlineLeaders = append(onlineLeaders, n)
+			}
+		} else if isLeader {
+			offlineLeaders = append(offlineLeaders, n)
+		}
+	}
+
+	for _, group := range [][]db.Node{onlineLeaders, onlineNodes, offlineLeaders, nodes} {
+		if ip := pickPublic(group); ip != "" {
+			return ip
+		}
+	}
+	for _, group := range [][]db.Node{onlineLeaders, onlineNodes, offlineLeaders, nodes} {
+		if ip := pickNonLoopback(group); ip != "" {
+			return ip
+		}
+	}
+	return "127.0.0.1"
+}
+
+// cleanDomain strips protocol schemes, port numbers, and path suffixes from domain strings.
+func cleanDomain(domain string) string {
+	d := strings.TrimSpace(domain)
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	if idx := strings.Index(d, "/"); idx != -1 {
+		d = d[:idx]
+	}
+	if idx := strings.Index(d, ":"); idx != -1 {
+		d = d[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(d))
+}
+
+// isValidDomain validates whether a domain string conforms to RFC hostname standards or wildcard syntax.
+func isValidDomain(domain string) bool {
+	if domain == "localhost" {
+		return true
+	}
+	check := domain
+	if strings.HasPrefix(check, "*.") {
+		check = check[2:]
+	}
+	if len(check) > 253 || len(check) < 3 {
+		return false
+	}
+	// Support sslip.io, nip.io, or standard domains
+	return domainRegex.MatchString(check)
+}
+
+// UpdateSettingRequest holds the JSON payload for updating a global cluster setting key.
+type UpdateSettingRequest struct {
+	Value any `json:"value"`
+}
+
+// VerifyDomainRequest specifies parameters for testing DNS A-record propagation and SSL status.
+type VerifyDomainRequest struct {
+	Domain     string `json:"domain"`
+	ExpectedIP string `json:"expectedIp,omitempty"`
+}
+
+// VerifyDomainResponse describes DNS resolution, A-record matches, and TLS certificate expiration.
+type VerifyDomainResponse struct {
+	Domain        string   `json:"domain"`
+	Valid         bool     `json:"valid"`
+	DnsVerified   bool     `json:"dnsVerified"`
+	ResolvedIPs   []string `json:"resolvedIps"`
+	ExpectedIP    string   `json:"expectedIp"`
+	SSLActive     bool     `json:"sslActive"`
+	SSLStatus     string   `json:"sslStatus"` // "active", "pending_dns", "pending_acme", "error"
+	SSLIssuer     string   `json:"sslIssuer,omitempty"`
+	SSLExpiresAt  string   `json:"sslExpiresAt,omitempty"`
+	Message       string   `json:"message"`
+	LastCheckedAt string   `json:"lastCheckedAt"`
+}
+
+func registerSettingsRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
+	r.Route("/settings", func(r chi.Router) {
+		// Domain verification & SSL check
+		r.With(RequireAdmin).Post("/domain/verify", handleVerifyDomain(orch))
+
+		// S3 Bucket Connectivity Test
+		r.With(RequireAdmin).Post("/s3/test", handleTestS3(orch))
+
+		// Notification Webhook / Alert Test
+		r.With(RequireAdmin).Post("/notifications/test", handleTestNotifications(orch))
+
+		// GET /api/v1/settings
+		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			list, err := orch.Queries().ListSettings(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+
+			result := make(map[string]any)
+			for _, item := range list {
+				var parsed any
+				if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
+					decrypted := decryptSettingValue(item.Key, parsed)
+					result[item.Key] = sanitizeSettingValue(item.Key, decrypted)
+				} else {
+					decrypted := decryptSettingValue(item.Key, item.Value)
+					result[item.Key] = sanitizeSettingValue(item.Key, decrypted)
+				}
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(result)
+		})
+
+		// GET /api/v1/settings/{key}
+		r.Get("/{key}", func(w http.ResponseWriter, r *http.Request) {
+			key := chi.URLParam(r, "key")
+			setting, err := orch.Queries().GetSetting(r.Context(), key)
+			if err != nil {
+				http.Error(w, "setting not found", http.StatusNotFound)
+				return
+			}
+
+			var parsed any
+			if err := json.Unmarshal([]byte(setting.Value), &parsed); err == nil {
+				decrypted := decryptSettingValue(key, parsed)
+				sanitized := sanitizeSettingValue(key, decrypted)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(sanitized)
+				return
+			}
+
+			decrypted := decryptSettingValue(key, setting.Value)
+			sanitized := sanitizeSettingValue(key, decrypted)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": sanitized})
+		})
+
+		// PUT /api/v1/settings/{key}
+		r.With(RequireAdmin).Put("/{key}", func(w http.ResponseWriter, r *http.Request) {
+			key := chi.URLParam(r, "key")
+			if !allowedSettingKeys[key] {
+				RespondError(w, http.StatusBadRequest, "unknown setting key")
+				return
+			}
+			var req UpdateSettingRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+
+			if key == "domain_settings" {
+				var ds struct {
+					Domain string `json:"domain"`
+				}
+				if dsBytes, err := json.Marshal(req.Value); err == nil {
+					if err := json.Unmarshal(dsBytes, &ds); err == nil && ds.Domain != "" {
+						clean := cleanDomain(ds.Domain)
+						if !isValidDomain(clean) {
+							http.Error(w, `{"error":"Invalid domain format. Please provide a valid FQDN (e.g. console.example.com)."}`, http.StatusBadRequest)
+							return
+						}
+					}
+				}
+			}
+
+			// If existing setting exists, preserve secrets that were not changed (still masked)
+			if existing, err := orch.Queries().GetSetting(r.Context(), key); err == nil && existing.Value != "" {
+				var existingParsed any
+				if err := json.Unmarshal([]byte(existing.Value), &existingParsed); err == nil {
+					existingDecrypted := decryptSettingValue(key, existingParsed)
+					req.Value = restoreRedactedValues(req.Value, existingDecrypted)
+				}
+			}
+
+			encryptedValue := encryptSettingValue(key, req.Value)
+			valBytes, err := json.Marshal(encryptedValue)
+			if err != nil {
+				http.Error(w, "invalid value serialization", http.StatusBadRequest)
+				return
+			}
+
+			setting, err := orch.Queries().SetSetting(r.Context(), db.SetSettingParams{
+				Key:   key,
+				Value: string(valBytes),
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+
+			if key == "domain_settings" {
+				_ = SyncConsoleTraefikConfig(r.Context(), orch)
+			}
+			if key == "domain_settings" || key == "platform_settings" {
+				orch.RequestPlaceholderSyncAll(r.Context())
+			}
+
+			_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+				Action:     "update_setting",
+				TargetType: "settings",
+				TargetID:   key,
+				TargetName: key,
+			})
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(setting)
+		})
+
+		// POST /api/v1/settings (batch save)
+		r.With(RequireAdmin).Post("/", func(w http.ResponseWriter, r *http.Request) {
+			var batch map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+
+			for k := range batch {
+				if !allowedSettingKeys[k] {
+					RespondError(w, http.StatusBadRequest, "unknown setting key")
+					return
+				}
+			}
+
+			for k, v := range batch {
+				if existing, err := orch.Queries().GetSetting(r.Context(), k); err == nil && existing.Value != "" {
+					var existingParsed any
+					if err := json.Unmarshal([]byte(existing.Value), &existingParsed); err == nil {
+						existingDecrypted := decryptSettingValue(k, existingParsed)
+						v = restoreRedactedValues(v, existingDecrypted)
+					}
+				}
+				encryptedVal := encryptSettingValue(k, v)
+				valBytes, err := json.Marshal(encryptedVal)
+				if err != nil {
+					continue
+				}
+				_, _ = orch.Queries().SetSetting(r.Context(), db.SetSettingParams{
+					Key:   k,
+					Value: string(valBytes),
+				})
+			}
+
+			if _, hasDomainSettings := batch["domain_settings"]; hasDomainSettings {
+				_ = SyncConsoleTraefikConfig(r.Context(), orch)
+			}
+			_, hasPlatform := batch["platform_settings"]
+			if _, hasDomainSettings := batch["domain_settings"]; hasDomainSettings || hasPlatform {
+				orch.RequestPlaceholderSyncAll(r.Context())
+			}
+
+			_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+				Action:     "batch_update_settings",
+				TargetType: "settings",
+				TargetID:   "cluster",
+				TargetName: "Cluster Settings",
+			})
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
+		})
+	})
+}
+
+func handleVerifyDomain(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req VerifyDomainRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+
+		domain := cleanDomain(req.Domain)
+		if domain == "" {
+			http.Error(w, `{"error":"domain is required"}`, http.StatusBadRequest)
+			return
+		}
+
+		if !isValidDomain(domain) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":  "Invalid domain format. Please provide a valid FQDN (e.g. console.example.com).",
+				"domain": domain,
+				"valid":  false,
+			})
+			return
+		}
+
+		nodes, _ := orch.Queries().ListNodes(r.Context())
+		clusterHasPublicIP := clusterNodesHavePublicIP(nodes)
+
+		// Resolve ExpectedIP if empty: prefer online leader's PublicIp, then online node PublicIp,
+		// falling back to non-loopback private IP before 127.0.0.1.
+		expectedIP := strings.TrimSpace(req.ExpectedIP)
+		if expectedIP == "" {
+			expectedIP = resolveExpectedNodeIP(nodes)
+		}
+		if expectedIP == "" {
+			expectedIP = "127.0.0.1"
+		}
+
+		lookupDomain := domain
+		if strings.HasPrefix(lookupDomain, "*.") {
+			lookupDomain = lookupDomain[2:]
+		}
+
+		// DNS resolution check
+		var resolvedIPs []string
+		dnsVerified := false
+		isLocalDomain := lookupDomain == "localhost" || lookupDomain == "127.0.0.1" || strings.HasSuffix(lookupDomain, ".local")
+		disallowPrivateMatch := !isLocalDomain && (clusterHasPublicIP || isPublicIP(expectedIP))
+
+		if isLocalDomain {
+			resolvedIPs = []string{"127.0.0.1"}
+			dnsVerified = (expectedIP == "127.0.0.1" || expectedIP == "")
+		} else if embeddedIP := extractWildcardDNSIP(lookupDomain); embeddedIP != "" {
+			resolvedIPs = []string{embeddedIP}
+			if embeddedIP == expectedIP && !(disallowPrivateMatch && isPrivateOrLoopbackIP(embeddedIP)) {
+				dnsVerified = true
+			}
+		} else {
+			lookupCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			ips, err := lookupDomainIPs(lookupCtx, lookupDomain)
+			if err == nil {
+				for _, ip := range ips {
+					ipStr := ip.String()
+					resolvedIPs = append(resolvedIPs, ipStr)
+					if ipStr == expectedIP && !(disallowPrivateMatch && isPrivateOrLoopbackIP(ipStr)) {
+						dnsVerified = true
+					}
+				}
+			}
+		}
+
+		// TLS/SSL reachability check
+		sslActive := false
+		sslStatus := "pending_dns"
+		sslIssuer := ""
+		sslExpiresAt := ""
+
+		if dnsVerified {
+			sslStatus = "pending_acme"
+			dialer := &net.Dialer{Timeout: 2 * time.Second}
+			conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(lookupDomain, "443"), &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         lookupDomain,
+			})
+			if err == nil {
+				defer conn.Close()
+				state := conn.ConnectionState()
+				if len(state.PeerCertificates) > 0 {
+					cert := state.PeerCertificates[0]
+					sslActive = true
+					sslStatus = "active"
+					if cert.Issuer.CommonName != "" {
+						sslIssuer = cert.Issuer.CommonName
+					} else if len(cert.Issuer.Organization) > 0 {
+						sslIssuer = cert.Issuer.Organization[0]
+					} else {
+						sslIssuer = "Let's Encrypt Authority"
+					}
+					sslExpiresAt = cert.NotAfter.Format(time.RFC3339)
+				}
+			}
+		}
+
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		var message string
+		if sslActive {
+			message = fmt.Sprintf("Domain %s is properly pointed to %s with active TLS certificate (%s).", domain, expectedIP, sslIssuer)
+		} else if dnsVerified {
+			message = fmt.Sprintf("DNS points to %s. Let's Encrypt TLS certificate issue/challenge is being negotiated via Traefik.", expectedIP)
+		} else {
+			if len(resolvedIPs) == 0 {
+				message = fmt.Sprintf("No DNS A record found for %s. Point an A record to cluster leader IP %s.", domain, expectedIP)
+			} else {
+				message = fmt.Sprintf("DNS for %s resolves to [%s], but cluster leader expects %s.", domain, strings.Join(resolvedIPs, ", "), expectedIP)
+			}
+		}
+
+		resp := VerifyDomainResponse{
+			Domain:        domain,
+			Valid:         true,
+			DnsVerified:   dnsVerified,
+			ResolvedIPs:   resolvedIPs,
+			ExpectedIP:    expectedIP,
+			SSLActive:     sslActive,
+			SSLStatus:     sslStatus,
+			SSLIssuer:     sslIssuer,
+			SSLExpiresAt:  sslExpiresAt,
+			Message:       message,
+			LastCheckedAt: nowStr,
+		}
+
+		// Update domain_settings in cluster_settings table
+		if existing, err := orch.Queries().GetSetting(r.Context(), "domain_settings"); err == nil && existing.Value != "" {
+			var current map[string]any
+			if err := json.Unmarshal([]byte(existing.Value), &current); err == nil {
+				current["domain"] = domain
+				current["dnsVerified"] = dnsVerified
+				current["sslActive"] = sslActive
+				current["sslStatus"] = sslStatus
+				if sslIssuer != "" {
+					current["sslIssuer"] = sslIssuer
+				}
+				if sslExpiresAt != "" {
+					current["sslExpiresAt"] = sslExpiresAt
+				}
+				current["lastCheckedAt"] = nowStr
+				if valBytes, err := json.Marshal(current); err == nil {
+					_, _ = orch.Queries().SetSetting(r.Context(), db.SetSettingParams{
+						Key:   "domain_settings",
+						Value: string(valBytes),
+					})
+				}
+			}
+		}
+
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "verify_cluster_domain",
+			TargetType: "settings",
+			TargetID:   "domain_settings",
+			TargetName: domain,
+			Metadata: map[string]interface{}{
+				"dns_verified": dnsVerified,
+				"ssl_active":   sslActive,
+				"ssl_status":   sslStatus,
+				"expected_ip":  expectedIP,
+			},
+		})
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+}
+
+var sensitiveSettingKeys = map[string]bool{
+	"privatekey":            true,
+	"private_key":           true,
+	"clientsecret":          true,
+	"client_secret":         true,
+	"webhooksecret":         true,
+	"webhook_secret":        true,
+	"secretaccesskey":       true,
+	"secret_access_key":     true,
+	"secretkey":             true,
+	"secret_key":            true,
+	"cloudflareapitoken":    true,
+	"cloudflare_api_token":  true,
+	"apitoken":              true,
+	"api_token":             true,
+	"apikey":                true,
+	"api_key":               true,
+	"bottoken":              true,
+	"bot_token":             true,
+	"telegrambottoken":      true,
+	"telegram_bot_token":    true,
+	"recoverycodes":         true,
+	"recovery_codes":        true,
+	"secret":                true,
+	"password":              true,
+	"smtppassword":          true,
+	"smtp_password":         true,
+	"token":                 true,
+	"github_token":          true,
+	"github_webhook_secret": true,
+}
+
+// encryptedAtRestExtraKeys lists credential fields encrypted in SQLite at rest in addition to
+// sensitiveSettingKeys (for example S3 access key IDs and outbound notification webhook URLs).
+var encryptedAtRestExtraKeys = map[string]bool{
+	"accesskeyid":       true,
+	"access_key_id":     true,
+	"accesskey":         true,
+	"access_key":        true,
+	"webhookurl":        true,
+	"webhook_url":       true,
+	"discordwebhook":    true,
+	"discord_webhook":   true,
+	"slackwebhook":      true,
+	"slack_webhook":     true,
+	"slackwebhookurl":   true,
+	"slack_webhook_url": true,
+}
+
+func isSensitiveKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if sensitiveSettingKeys[lk] {
+		return true
+	}
+	if strings.HasSuffix(lk, "_secret") ||
+		strings.HasSuffix(lk, "_token") ||
+		strings.HasSuffix(lk, "_password") ||
+		strings.HasSuffix(lk, "_private_key") ||
+		strings.HasSuffix(lk, "_api_key") ||
+		strings.HasSuffix(lk, "bottoken") ||
+		strings.HasSuffix(lk, "apitoken") {
+		return true
+	}
+	return false
+}
+
+func isEncryptedSettingField(k string) bool {
+	if isSensitiveKey(k) {
+		return true
+	}
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if encryptedAtRestExtraKeys[lk] {
+		return true
+	}
+	return strings.HasSuffix(lk, "_access_key") || strings.HasSuffix(lk, "_access_key_id")
+}
+
+func encryptSettingValue(settingKey string, val any) any {
+	if settingKey == "user_invites" {
+		return val
+	}
+	if isEncryptedSettingField(settingKey) {
+		if s, ok := val.(string); ok && s != "" && !strings.HasPrefix(s, "enc:v1:") {
+			if enc, err := security.Encrypt(s); err == nil {
+				return enc
+			}
+		}
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			if isEncryptedSettingField(k) {
+				if s, isStr := item.(string); isStr && s != "" {
+					if !strings.HasPrefix(s, "enc:v1:") {
+						if enc, err := security.Encrypt(s); err == nil {
+							res[k] = enc
+							continue
+						}
+					}
+					res[k] = s
+					continue
+				} else if sl, isSlice := item.([]any); isSlice && len(sl) > 0 {
+					encSlice := make([]any, len(sl))
+					for i, elem := range sl {
+						if es, ok := elem.(string); ok && es != "" && !strings.HasPrefix(es, "enc:v1:") {
+							if enc, err := security.Encrypt(es); err == nil {
+								encSlice[i] = enc
+								continue
+							}
+						}
+						encSlice[i] = elem
+					}
+					res[k] = encSlice
+					continue
+				}
+			}
+			res[k] = encryptSettingValue(k, item)
+		}
+		return res
+	case []any:
+		res := make([]any, len(v))
+		for i, item := range v {
+			res[i] = encryptSettingValue(settingKey, item)
+		}
+		return res
+	default:
+		return val
+	}
+}
+
+func decryptSettingValue(settingKey string, val any) any {
+	if settingKey == "user_invites" {
+		return val
+	}
+	switch v := val.(type) {
+	case string:
+		if strings.HasPrefix(v, "enc:v1:") {
+			if dec, err := security.Decrypt(v); err == nil {
+				return dec
+			}
+		}
+		return v
+	case map[string]any:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			res[k] = decryptSettingValue(k, item)
+		}
+		return res
+	case []any:
+		res := make([]any, len(v))
+		for i, item := range v {
+			res[i] = decryptSettingValue(settingKey, item)
+		}
+		return res
+	default:
+		return val
+	}
+}
+
+func scrubSettingSecrets(settingKey string, val any) (any, bool) {
+	switch v := val.(type) {
+	case map[string]any:
+		changed := false
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			if isEncryptedSettingField(k) {
+				changed = true
+				continue
+			}
+			cleaned, childChanged := scrubSettingSecrets(k, item)
+			if childChanged {
+				changed = true
+			}
+			res[k] = cleaned
+		}
+		return res, changed
+	case []any:
+		changed := false
+		res := make([]any, len(v))
+		for i, item := range v {
+			cleaned, childChanged := scrubSettingSecrets(settingKey, item)
+			if childChanged {
+				changed = true
+			}
+			res[i] = cleaned
+		}
+		return res, changed
+	default:
+		return val, false
+	}
+}
+
+func sanitizeSettingValue(settingKey string, val any) any {
+	if settingKey == "user_invites" {
+		return val
+	}
+	if isSensitiveKey(settingKey) {
+		if s, ok := val.(string); ok && s != "" {
+			return "••••••••"
+		}
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			if isSensitiveKey(k) {
+				if _, isStr := item.(string); isStr && item != "" {
+					res[k] = "••••••••"
+					continue
+				} else if sl, isSlice := item.([]any); isSlice && len(sl) > 0 {
+					masked := make([]any, len(sl))
+					for i := range sl {
+						masked[i] = "••••••••"
+					}
+					res[k] = masked
+					continue
+				}
+			}
+			res[k] = sanitizeSettingValue(k, item)
+		}
+		return res
+	case []any:
+		res := make([]any, len(v))
+		for i, item := range v {
+			res[i] = sanitizeSettingValue(settingKey, item)
+		}
+		return res
+	default:
+		return val
+	}
+}
+
+func restoreRedactedValues(incoming, existing any) any {
+	switch in := incoming.(type) {
+	case string:
+		if in == "••••••••" {
+			if exStr, ok := existing.(string); ok {
+				return exStr
+			}
+		}
+		return in
+	case map[string]any:
+		exMap, _ := existing.(map[string]any)
+		res := make(map[string]any, len(in))
+		for k, v := range in {
+			if exMap != nil {
+				res[k] = restoreRedactedValues(v, exMap[k])
+			} else {
+				res[k] = v
+			}
+		}
+		return res
+	case []any:
+		exSlice, _ := existing.([]any)
+		res := make([]any, len(in))
+		for i, v := range in {
+			if exSlice != nil && i < len(exSlice) {
+				res[i] = restoreRedactedValues(v, exSlice[i])
+			} else {
+				res[i] = v
+			}
+		}
+		return res
+	default:
+		return incoming
+	}
+}
+
+type TestS3Request struct {
+	Endpoint       string `json:"endpoint"`
+	Bucket         string `json:"bucket"`
+	Region         string `json:"region"`
+	AccessKey      string `json:"accessKey"`
+	SecretKey      string `json:"secretKey"`
+	ForcePathStyle bool   `json:"forcePathStyle"`
+}
+
+type TestS3Response struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+	Error   string `json:"error,omitempty"`
+}
+
+func handleTestS3(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req TestS3Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+
+		if req.Endpoint == "" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TestS3Response{
+				OK:    false,
+				Error: "S3 Endpoint URL is required.",
+			})
+			return
+		}
+
+		if req.Bucket == "" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TestS3Response{
+				OK:    false,
+				Error: "Bucket name is required.",
+			})
+			return
+		}
+
+		endpoint := strings.TrimRight(req.Endpoint, "/")
+		if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+			endpoint = "https://" + endpoint
+		}
+
+		parsedURL, err := url.Parse(endpoint)
+		if err != nil || parsedURL.Host == "" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TestS3Response{
+				OK:    false,
+				Error: fmt.Sprintf("Invalid S3 endpoint URL: %s", req.Endpoint),
+			})
+			return
+		}
+
+		client := &http.Client{Timeout: 6 * time.Second}
+		isR2 := strings.Contains(parsedURL.Host, "r2.cloudflarestorage.com")
+		testURL := endpoint
+		if req.ForcePathStyle || isR2 {
+			testURL = fmt.Sprintf("%s/%s", endpoint, url.PathEscape(req.Bucket))
+		} else {
+			testURL = fmt.Sprintf("%s://%s.%s", parsedURL.Scheme, req.Bucket, parsedURL.Host)
+		}
+
+		testReq, err := http.NewRequestWithContext(r.Context(), http.MethodHead, testURL, nil)
+		if err != nil {
+			testReq, _ = http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+		}
+
+		secretKey := req.SecretKey
+		if secretKey == "••••••••" || secretKey == "" || req.AccessKey == "••••••••" || req.AccessKey == "" {
+			if storedBuckets, err := loadS3Buckets(r.Context(), orch); err == nil {
+				for _, sb := range storedBuckets {
+					if sb.Bucket == req.Bucket && (req.Endpoint == "" || sb.Endpoint == req.Endpoint || sb.AccessKeyID == req.AccessKey) {
+						if secretKey == "••••••••" || secretKey == "" {
+							secretKey = sb.SecretAccessKey
+						}
+						if req.AccessKey == "••••••••" || req.AccessKey == "" {
+							req.AccessKey = sb.AccessKeyID
+						}
+						break
+					}
+				}
+			}
+		}
+
+		if req.AccessKey != "" && secretKey != "" && secretKey != "••••••••" {
+			region := req.Region
+			if region == "" || region == "auto" {
+				region = "us-east-1"
+			}
+			now := time.Now().UTC()
+			amzDate := now.Format("20060102T150405Z")
+			dateStamp := now.Format("20060102")
+			contentHash := sha256Hex(nil)
+
+			testReq.Header.Set("Host", testReq.URL.Host)
+			testReq.Header.Set("x-amz-date", amzDate)
+			testReq.Header.Set("x-amz-content-sha256", contentHash)
+
+			canonicalURI := testReq.URL.EscapedPath()
+			if canonicalURI == "" {
+				canonicalURI = "/"
+			}
+			canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", testReq.URL.Host, contentHash, amzDate)
+			signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+			canonicalRequest := fmt.Sprintf("%s\n%s\n\n%s\n%s\n%s", testReq.Method, canonicalURI, canonicalHeaders, signedHeaders, contentHash)
+			credentialScope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
+			stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%s", amzDate, credentialScope, sha256Hex([]byte(canonicalRequest)))
+
+			kDate := hmacSHA256Bytes([]byte("AWS4"+secretKey), dateStamp)
+			kRegion := hmacSHA256Bytes(kDate, region)
+			kService := hmacSHA256Bytes(kRegion, "s3")
+			kSigning := hmacSHA256Bytes(kService, "aws4_request")
+			signature := hex.EncodeToString(hmacSHA256Bytes(kSigning, stringToSign))
+
+			authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", req.AccessKey, credentialScope, signedHeaders, signature)
+			testReq.Header.Set("Authorization", authHeader)
+		}
+
+		resp, err := client.Do(testReq)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TestS3Response{
+				OK:    false,
+				Error: fmt.Sprintf("Connection failed to %s: %v", parsedURL.Host, err),
+			})
+			return
+		}
+		defer resp.Body.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			_ = json.NewEncoder(w).Encode(TestS3Response{
+				OK:      true,
+				Message: fmt.Sprintf("Bucket '%s' on %s reached and credentials verified (HTTP %d).", req.Bucket, parsedURL.Host, resp.StatusCode),
+			})
+			return
+		}
+
+		errMsg := fmt.Sprintf("S3 endpoint returned error HTTP %d for bucket '%s'.", resp.StatusCode, req.Bucket)
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			errMsg = fmt.Sprintf("Access denied (HTTP 403): Invalid credentials or insufficient permissions for bucket '%s'.", req.Bucket)
+		case http.StatusUnauthorized:
+			errMsg = fmt.Sprintf("Unauthorized (HTTP 401): Check Access Key ID and Secret Access Key.")
+		case http.StatusNotFound:
+			errMsg = fmt.Sprintf("Bucket '%s' not found on %s (HTTP 404).", req.Bucket, parsedURL.Host)
+		}
+
+		_ = json.NewEncoder(w).Encode(TestS3Response{
+			OK:    false,
+			Error: errMsg,
+		})
+	}
+}
+
+type TestNotificationRequest struct {
+	WebhookURL       string `json:"webhookUrl,omitempty"`
+	SlackWebhookURL  string `json:"slackWebhookUrl,omitempty"`
+	TelegramBotToken string `json:"telegramBotToken,omitempty"`
+	TelegramChatID   string `json:"telegramChatId,omitempty"`
+}
+
+type NotificationChannelResult struct {
+	Channel    string `json:"channel"`
+	OK         bool   `json:"ok"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// telegramAPIBase is a variable so tests can point the Telegram test at a local server.
+var telegramAPIBase = "https://api.telegram.org"
+
+const redactedSettingValue = "••••••••"
+
+// storedTelegramToken returns the saved bot token when the console sends back the masked
+// placeholder it received from the settings API.
+func storedTelegramToken(ctx context.Context, orch *orchestrator.Orchestrator, sent string) string {
+	if sent != redactedSettingValue {
+		return sent
+	}
+	row, err := orch.Queries().GetSetting(ctx, "platform_settings")
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		TelegramBotToken string `json:"telegramBotToken"`
+	}
+	if json.Unmarshal([]byte(row.Value), &cfg) != nil {
+		return ""
+	}
+	token, err := security.Decrypt(cfg.TelegramBotToken)
+	if err != nil {
+		return cfg.TelegramBotToken
+	}
+	return token
+}
+
+func dispatchTestWebhook(ctx context.Context, client *http.Client, channel, targetURL string, payload any) NotificationChannelResult {
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return NotificationChannelResult{
+			Channel: channel,
+			OK:      false,
+			Error:   "invalid webhook URL scheme",
+		}
+	}
+	body, _ := json.Marshal(payload)
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	if err != nil {
+		return NotificationChannelResult{
+			Channel: channel,
+			OK:      false,
+			Error:   err.Error(),
+		}
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(postReq)
+	if err != nil {
+		return NotificationChannelResult{
+			Channel: channel,
+			OK:      false,
+			Error:   err.Error(),
+		}
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		return NotificationChannelResult{
+			Channel:    channel,
+			OK:         true,
+			StatusCode: resp.StatusCode,
+		}
+	}
+	return NotificationChannelResult{
+		Channel:    channel,
+		OK:         false,
+		StatusCode: resp.StatusCode,
+		Error:      fmt.Sprintf("HTTP %d", resp.StatusCode),
+	}
+}
+
+func handleTestNotifications(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req TestNotificationRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		client := &http.Client{Timeout: 4 * time.Second}
+		results := make([]NotificationChannelResult, 0, 3)
+
+		if strings.TrimSpace(req.WebhookURL) != "" {
+			res := dispatchTestWebhook(r.Context(), client, "Discord Webhook", strings.TrimSpace(req.WebhookURL), map[string]any{
+				"content": "🐙 **Takō Platform Alert Test**: Outbound webhook telemetry integration verified successfully.",
+				"embeds": []map[string]any{
+					{
+						"title":       "Cluster Monitoring Notification Test",
+						"description": "Synthetic alert triggered from GoPloy Platform Settings.",
+						"color":       3066993,
+						"timestamp":   time.Now().UTC().Format(time.RFC3339),
+					},
+				},
+			})
+			results = append(results, res)
+		}
+
+		if strings.TrimSpace(req.SlackWebhookURL) != "" && !strings.Contains(req.SlackWebhookURL, "XXXXX") {
+			res := dispatchTestWebhook(r.Context(), client, "Slack Webhook", strings.TrimSpace(req.SlackWebhookURL), map[string]any{
+				"text": "🐙 *Takō Platform Alert Test*: Outbound Slack integration verified successfully.",
+			})
+			results = append(results, res)
+		}
+
+		telegramToken := storedTelegramToken(r.Context(), orch, strings.TrimSpace(req.TelegramBotToken))
+		if telegramToken != "" && strings.TrimSpace(req.TelegramChatID) != "" {
+			res := dispatchTestWebhook(r.Context(), client, "Telegram Bot", telegramAPIBase+"/bot"+telegramToken+"/sendMessage", map[string]any{
+				"chat_id": strings.TrimSpace(req.TelegramChatID),
+				"text":    "GoPloy test alert: this chat will receive deployment results.",
+			})
+			res.Error = strings.ReplaceAll(res.Error, telegramToken, "[token]")
+			results = append(results, res)
+		}
+
+		if len(results) == 0 {
+			RespondJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "No notification channel is configured. Add a Discord webhook, a Slack webhook or a Telegram bot, then test again.",
+			})
+			return
+		}
+
+		var succeeded []string
+		for _, res := range results {
+			if res.OK {
+				succeeded = append(succeeded, res.Channel)
+			}
+		}
+
+		targetName := strings.Join(succeeded, ", ")
+		if targetName == "" {
+			targetName = "failed"
+		}
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "test_notifications",
+			TargetType: "notifications",
+			TargetID:   "outbound_webhooks",
+			TargetName: targetName,
+		})
+
+		if len(succeeded) == 0 {
+			RespondJSON(w, http.StatusBadGateway, map[string]any{
+				"ok":      false,
+				"error":   "All configured notification channels failed.",
+				"results": results,
+			})
+			return
+		}
+
+		RespondJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("Test alert dispatched via %s.", strings.Join(succeeded, ", ")),
+			"results": results,
+		})
+	}
+}

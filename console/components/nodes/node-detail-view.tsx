@@ -1,0 +1,832 @@
+"use client"
+
+import { formatBytes } from "@/lib/adapters"
+import { NodeIngressBadge } from "@/components/nodes/node-ingress-badge"
+import * as React from "react"
+import { useScrollActiveTab } from "@/hooks/use-scroll-active-tab"
+import Link from "next/link"
+import type { Route } from "next"
+import {
+  Activity,
+  ArrowLeft,
+  ArrowUpCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  HardDrive,
+  Layers,
+  MoreHorizontal,
+  RotateCw,
+  Server,
+  Shield,
+  MapPin,
+  Trash2,
+} from "lucide-react"
+
+import { Button } from "@/components/ui/button"
+import { motion } from "motion/react"
+import { Flag } from "@/components/ui/flag"
+import { EmptyState } from "@/components/ui/empty-state"
+import { DeleteNodeDialog } from "@/components/nodes/delete-node-dialog"
+import { NodeLocationDialog } from "@/components/nodes/node-location-dialog"
+import { NodeMetricsCharts } from "@/components/nodes/node-metrics-charts"
+import { NodeTraefikConfigView } from "@/components/nodes/node-traefik-config-view"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { usePlatformData } from "@/context/platform-data-context"
+import {
+  useNode,
+  useRestartNodeAgent,
+  usePruneNodeDisk,
+} from "@/hooks/use-nodes"
+import { copyToClipboard } from "@/lib/clipboard"
+import { activeStatusDotClass, statusDotClass } from "@/lib/status"
+import { cn } from "@/lib/utils"
+import { AgentBuildBadge } from "@/components/nodes/agent-build-badge"
+import { OsIcon } from "@/components/ui/os-icon"
+import {
+  NODE_ROLE,
+  NODE_STATUS,
+  USER_ROLE,
+  type ServiceStatus,
+} from "@/types/platform"
+
+const STATUS_RESET_MS = 3000
+
+export const NODE_DETAIL_TAB = {
+  METRICS: "metrics",
+  CONTAINERS: "containers",
+  TRAEFIK: "traefik",
+} as const
+
+type TabType = (typeof NODE_DETAIL_TAB)[keyof typeof NODE_DETAIL_TAB]
+
+interface NodeContainer {
+  key: string
+  serviceId: string
+  projectId?: string
+  name: string
+  serviceName: string
+  state: string
+  health?: string
+  serviceStatus: ServiceStatus
+  restartCount: number
+  startedAt?: string
+}
+
+function containerDotClass(container: NodeContainer): string {
+  switch (container.state.toLowerCase()) {
+    case "running":
+      return "bg-emerald-500"
+    case "restarting":
+    case "paused":
+      return "bg-amber-500"
+    case "exited":
+    case "dead":
+      return "bg-destructive"
+    default:
+      return statusDotClass(container.serviceStatus)
+  }
+}
+
+interface NodeDetailViewProps {
+  nodeId: string
+}
+
+export function NodeDetailView({ nodeId }: NodeDetailViewProps) {
+  const { data: nodeQuery } = useNode(nodeId)
+  const restartAgentMutation = useRestartNodeAgent()
+  const pruneDiskMutation = usePruneNodeDisk()
+
+  const {
+    nodes,
+    services,
+    currentUser,
+    updateService,
+    deleteNode,
+    addAuditLog,
+  } = usePlatformData()
+  const node = nodeQuery || nodes.find((n) => n.id === nodeId)
+  const actorName =
+    currentUser.email || currentUser.name || "admin@goploy.local"
+
+  const [activeTab, setActiveTab] = React.useState<TabType>("metrics")
+  const tabBarRef = useScrollActiveTab<HTMLDivElement>(activeTab)
+  const [copiedIp, setCopiedIp] = React.useState(false)
+  const [isRestartingAgent, setIsRestartingAgent] = React.useState(false)
+  const [agentRestartSuccess, setAgentRestartSuccess] = React.useState(false)
+  const [isPruning, setIsPruning] = React.useState(false)
+  const [pruneSuccess, setPruneSuccess] = React.useState<string | null>(null)
+  const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
+  const [locationDialogOpen, setLocationDialogOpen] = React.useState(false)
+  const canEditLocation =
+    currentUser.role === USER_ROLE.ADMIN || currentUser.role === USER_ROLE.OWNER
+  const [restartingServiceId, setRestartingServiceId] = React.useState<
+    string | null
+  >(null)
+
+  // Only containers the agent actually reported; a service without runtime
+  // data contributes no row instead of an invented one.
+  const containers: NodeContainer[] = React.useMemo(() => {
+    return services
+      .filter((s) => s.targetNodeId === nodeId)
+      .flatMap((s) =>
+        (s.containerRuntime ?? []).map((c) => ({
+          key: `${s.id}:${c.name}`,
+          serviceId: s.id,
+          projectId: s.projectId,
+          name: c.name,
+          serviceName: s.name,
+          state: c.state || s.containerState || s.status,
+          health: c.health || s.containerHealth,
+          serviceStatus: s.status,
+          restartCount: c.restartCount,
+          startedAt: c.startedAt,
+        }))
+      )
+  }, [services, nodeId])
+
+  if (!node) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center gap-2">
+          <Link
+            href="/nodes"
+            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <ArrowLeft className="size-3.5" />
+            <span>Back to Nodes</span>
+          </Link>
+        </div>
+        <EmptyState
+          icon={Server}
+          title="Node Not Found"
+          description="That node is not in this cluster."
+          actionLabel="Return to Nodes"
+          onAction={() => window.location.assign("/nodes")}
+        />
+      </div>
+    )
+  }
+
+  const isOnline = node.status === NODE_STATUS.ONLINE
+  const memoryUsedGb = (
+    (node.totalMemoryGb * node.memoryPercent) /
+    100
+  ).toFixed(1)
+
+  const handleCopyIp = async (e?: React.MouseEvent) => {
+    e?.stopPropagation()
+    e?.preventDefault()
+    if (await copyToClipboard(node.ipAddress)) {
+      setCopiedIp(true)
+      setTimeout(() => setCopiedIp(false), 2000)
+    }
+  }
+
+  const handleRestartAgent = async () => {
+    if (!node) return
+    setIsRestartingAgent(true)
+    try {
+      await restartAgentMutation.mutateAsync(node.id)
+      addAuditLog({
+        action: "Agent Restart Dispatched",
+        category: "node",
+        actor: { name: actorName, type: "user" },
+        target: `${node.name} (${node.id})`,
+        details: `Triggered remote agent update and reload sequence on ${node.ipAddress}`,
+        status: "success",
+      })
+      setAgentRestartSuccess(true)
+      setTimeout(() => setAgentRestartSuccess(false), STATUS_RESET_MS)
+    } catch {
+      setAgentRestartSuccess(false)
+    } finally {
+      setIsRestartingAgent(false)
+    }
+  }
+
+  const handlePruneDisk = async () => {
+    if (!node) return
+    setIsPruning(true)
+    try {
+      const pruned = await pruneDiskMutation.mutateAsync(node.id)
+      const freed = formatBytes(pruned.spaceReclaimedBytes)
+      setPruneSuccess(`Freed ${freed}`)
+      addAuditLog({
+        action: "Node Disk Pruned",
+        category: "node",
+        actor: { name: actorName, type: "user" },
+        target: `${node.name} (${node.id})`,
+        details: `Removed ${pruned.imagesDeleted} dangling images and reclaimed ${freed} on ${node.ipAddress}`,
+        status: "success",
+      })
+      setTimeout(() => setPruneSuccess(null), STATUS_RESET_MS)
+    } catch {
+      setPruneSuccess(null)
+    } finally {
+      setIsPruning(false)
+    }
+  }
+
+  const handleRestartService = async (serviceId: string) => {
+    setRestartingServiceId(serviceId)
+    try {
+      await updateService(serviceId, { action: "restart" })
+      addAuditLog({
+        action: "Service Restarted",
+        category: "deployment",
+        actor: { name: actorName, type: "user" },
+        target: serviceId,
+        details: `Triggered restart of service on node ${node.name}`,
+        status: "success",
+      })
+    } catch (e) {
+      console.error(e)
+    } finally {
+      setRestartingServiceId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Node Header Card */}
+      <div className="tk-enter flex flex-col gap-5 border border-border bg-card p-5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-start gap-4">
+          <Flag
+            src={node.location.flag}
+            alt={node.location.name}
+            width={44}
+            height={29}
+            className="h-8"
+          />
+
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl leading-7 font-bold text-foreground">
+                {node.name}
+              </h1>
+
+              <span
+                className={cn(
+                  "px-2 py-0.5 tk-label",
+                  node.role === NODE_ROLE.MASTER
+                    ? "border border-border bg-muted text-primary"
+                    : "bg-muted text-muted-foreground"
+                )}
+              >
+                {node.role}
+              </span>
+              <NodeIngressBadge status={node.ingressStatus} />
+
+              <div className="inline-flex items-center gap-1.5 border border-border bg-muted/40 px-2.5 py-0.5 font-mono text-xs">
+                <span
+                  className={cn("size-2", activeStatusDotClass(isOnline))}
+                />
+                <span className="capitalize">{node.status}</span>
+              </div>
+            </div>
+
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              {canEditLocation ? (
+                <button
+                  type="button"
+                  onClick={() => setLocationDialogOpen(true)}
+                  className="hover:text-foreground hover:underline"
+                  title="Edit label and location"
+                >
+                  {node.location.city || node.location.name}
+                </button>
+              ) : (
+                <span>{node.location.city || node.location.name}</span>
+              )}
+              <span>•</span>
+              <div className="flex items-center gap-1 font-mono">
+                <span>IP:</span>
+                <span className="text-foreground">{node.ipAddress}</span>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={handleCopyIp}
+                  className="size-5 text-muted-foreground hover:text-foreground"
+                  title={copiedIp ? "Copied IP address" : "Copy IP address"}
+                  aria-label={
+                    copiedIp ? "Copied IP address" : "Copy IP address"
+                  }
+                >
+                  {copiedIp ? (
+                    <Check className="size-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="size-3" />
+                  )}
+                </Button>
+              </div>
+              <span>•</span>
+              <span className="inline-flex items-center gap-1.5 font-mono">
+                <OsIcon os={node.os} className="size-3.5" />
+                {node.os}
+              </span>
+              <span>•</span>
+              <span className="font-mono">Uptime: {node.uptime}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Quick Operations */}
+        <div className="flex flex-wrap items-center gap-2">
+          {agentRestartSuccess && (
+            <span className="inline-flex items-center gap-1 border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 font-mono text-xs text-emerald-500">
+              <CheckCircle2 className="size-3" />
+              <span>Agent update signal sent</span>
+            </span>
+          )}
+          {pruneSuccess && (
+            <span className="inline-flex items-center gap-1 border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 font-mono text-xs text-emerald-500">
+              <CheckCircle2 className="size-3" />
+              <span>{pruneSuccess}</span>
+            </span>
+          )}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="md"
+                  variant="outline"
+                  className="gap-1.5 text-xs text-foreground hover:bg-muted"
+                >
+                  <MoreHorizontal className="size-3.5" />
+                  <span>Actions</span>
+                  <ChevronDown className="size-3 text-muted-foreground" />
+                </Button>
+              }
+            />
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuLabel>Node Operations</DropdownMenuLabel>
+              <DropdownMenuItem
+                disabled={isRestartingAgent || !node.agentConnected}
+                onClick={handleRestartAgent}
+                className="gap-2 text-xs"
+              >
+                {isRestartingAgent ? (
+                  <RotateCw className="size-3.5 animate-spin text-primary" />
+                ) : (
+                  <ArrowUpCircle className="size-3.5 text-primary" />
+                )}
+                <span>
+                  {isRestartingAgent
+                    ? "Updating Agent..."
+                    : "Update Agent to Latest"}
+                </span>
+              </DropdownMenuItem>
+
+              <DropdownMenuItem
+                disabled={isPruning || !node.agentConnected}
+                onClick={handlePruneDisk}
+                className="gap-2 text-xs"
+              >
+                {isPruning ? (
+                  <RotateCw className="size-3.5 animate-spin text-muted-foreground" />
+                ) : (
+                  <HardDrive className="size-3.5 text-muted-foreground" />
+                )}
+                <span>
+                  {isPruning ? "Pruning Disk..." : "Prune Docker Cache"}
+                </span>
+              </DropdownMenuItem>
+
+              {canEditLocation && (
+                <DropdownMenuItem
+                  onClick={() => setLocationDialogOpen(true)}
+                  className="gap-2 text-xs"
+                >
+                  <MapPin className="size-3.5 text-muted-foreground" />
+                  <span>Edit label and location</span>
+                </DropdownMenuItem>
+              )}
+
+              <DropdownMenuSeparator />
+
+              <DropdownMenuItem
+                disabled={node.role === NODE_ROLE.MASTER}
+                onClick={() => setDeleteDialogOpen(true)}
+                className="gap-2 text-xs text-destructive focus:bg-destructive/10 focus:text-destructive data-highlighted:bg-destructive/10 data-highlighted:text-destructive"
+              >
+                <Trash2 className="size-3.5" />
+                <span>
+                  {node.role === NODE_ROLE.MASTER
+                    ? "Master Cannot Be Removed"
+                    : "Remove Node"}
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+
+      {/* Metrics & Gauges Cards Grid */}
+      <div className="grid grid-cols-1 gap-px overflow-hidden border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
+        {/* CPU Gauge */}
+        <div className="bg-card p-4">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">CPU Utilization</span>
+          </div>
+          <div className="mt-3 flex items-baseline justify-between font-mono">
+            <span className="font-heading text-2xl font-bold text-foreground tabular-nums">
+              {node.cpuPercent}%
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {node.totalCores} vCPUs
+            </span>
+          </div>
+          <div className="mt-3 h-2 w-full overflow-hidden bg-muted">
+            <div
+              className={cn(
+                "h-full transition-all duration-240",
+                node.cpuPercent > 80
+                  ? "bg-destructive"
+                  : node.cpuPercent > 60
+                    ? "bg-amber-500"
+                    : "bg-muted-foreground"
+              )}
+              style={{ width: `${node.cpuPercent}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Memory Gauge */}
+        <div className="bg-card p-4">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">Memory Usage</span>
+          </div>
+          <div className="mt-3 flex items-baseline justify-between font-mono">
+            <span className="font-heading text-2xl font-bold text-foreground tabular-nums">
+              {node.memoryPercent}%
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {memoryUsedGb} / {node.totalMemoryGb} GB
+            </span>
+          </div>
+          <div className="mt-3 h-2 w-full overflow-hidden bg-muted">
+            <div
+              className={cn(
+                "h-full transition-all duration-240",
+                node.memoryPercent > 80
+                  ? "bg-destructive"
+                  : node.memoryPercent > 60
+                    ? "bg-amber-500"
+                    : "bg-muted-foreground"
+              )}
+              style={{ width: `${node.memoryPercent}%` }}
+            />
+          </div>
+          <div className="mt-3 flex justify-between font-mono text-xs text-muted-foreground">
+            <span>Available Free</span>
+            <span className="font-medium text-foreground">
+              {(node.totalMemoryGb - parseFloat(memoryUsedGb)).toFixed(1)} GB
+            </span>
+          </div>
+        </div>
+
+        {/* Disk Gauge */}
+        <div className="bg-card p-4">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">Disk Allocation</span>
+            <HardDrive className="size-4 text-muted-foreground" />
+          </div>
+          <div className="mt-3 flex items-baseline justify-between font-mono">
+            <span className="font-heading text-2xl font-bold text-foreground tabular-nums">
+              {node.diskPercent}%
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {node.diskTotalGb} GB
+            </span>
+          </div>
+          <div className="mt-3 h-2 w-full overflow-hidden bg-muted">
+            <div
+              className="h-full bg-muted-foreground/60 transition-all duration-240"
+              style={{ width: `${node.diskPercent}%` }}
+            />
+          </div>
+        </div>
+
+        {/* gRPC & Docker Engine */}
+        <div className="bg-card p-4">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">Agent & Engine</span>
+            <Shield className="size-4 text-primary" />
+          </div>
+          <div className="mt-2 space-y-1.5 font-mono text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-muted-foreground">Docker Engine:</span>
+              <span className="font-semibold text-foreground">
+                {node.dockerVersion}
+              </span>
+            </div>
+            {node.agentVersion && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">Agent:</span>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-semibold text-foreground">
+                    {node.agentVersion}
+                  </span>
+                  <AgentBuildBadge build={node.agentBuild} />
+                </span>
+              </div>
+            )}
+            {node.kernelVersion && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">Kernel:</span>
+                <span className="truncate text-foreground">
+                  {node.kernelVersion}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <span className="text-muted-foreground">Last Heartbeat:</span>
+              <span className="text-foreground">{node.lastHeartbeat}</span>
+            </div>
+            {node.networkRxKbps !== undefined &&
+              node.networkTxKbps !== undefined && (
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Network:</span>
+                  <span className="text-foreground tabular-nums">
+                    rx {node.networkRxKbps.toFixed(1)} · tx{" "}
+                    {node.networkTxKbps.toFixed(1)} kB/s
+                  </span>
+                </div>
+              )}
+          </div>
+        </div>
+      </div>
+
+      {/* Tabs Toolbar */}
+      <div
+        ref={tabBarRef}
+        className="flex [scrollbar-width:none] items-center gap-1 overflow-x-auto border-b border-border [&::-webkit-scrollbar]:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab(NODE_DETAIL_TAB.METRICS)}
+          className={cn(
+            "relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+            activeTab === NODE_DETAIL_TAB.METRICS
+              ? "font-semibold text-foreground"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {activeTab === NODE_DETAIL_TAB.METRICS && (
+            <motion.div
+              layoutId="node-detail-tab-indicator"
+              className="absolute right-0 bottom-0 left-0 h-0.5 bg-primary"
+              transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+            />
+          )}
+          <Activity className="size-3.5" />
+          <span>System Metrics</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab(NODE_DETAIL_TAB.CONTAINERS)}
+          className={cn(
+            "relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+            activeTab === NODE_DETAIL_TAB.CONTAINERS
+              ? "font-semibold text-foreground"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {activeTab === NODE_DETAIL_TAB.CONTAINERS && (
+            <motion.div
+              layoutId="node-detail-tab-indicator"
+              className="absolute right-0 bottom-0 left-0 h-0.5 bg-primary"
+              transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+            />
+          )}
+          <Layers className="size-3.5" />
+          <span>Containers</span>
+          <span className="py-0.2 bg-muted px-1.5 font-mono text-xs">
+            {containers.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab(NODE_DETAIL_TAB.TRAEFIK)}
+          className={cn(
+            "relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+            activeTab === NODE_DETAIL_TAB.TRAEFIK
+              ? "font-semibold text-foreground"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {activeTab === NODE_DETAIL_TAB.TRAEFIK && (
+            <motion.div
+              layoutId="node-detail-tab-indicator"
+              className="absolute right-0 bottom-0 left-0 h-0.5 bg-primary"
+              transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+            />
+          )}
+          <FileCode2 className="size-3.5" />
+          <span>Traefik Config</span>
+        </button>
+      </div>
+
+      {/* Tab Panels */}
+      <motion.div
+        key={activeTab}
+        initial={{ opacity: 0, y: 4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+      >
+        {activeTab === NODE_DETAIL_TAB.METRICS && (
+          <NodeMetricsCharts node={node} />
+        )}
+
+        {activeTab === NODE_DETAIL_TAB.CONTAINERS && (
+          <div className="space-y-4">
+            {containers.length === 0 ? (
+              <div className="border border-dashed border-border p-8 text-center">
+                <Layers className="mx-auto size-8 text-muted-foreground/60" />
+                <h3 className="mt-2 text-sm font-semibold text-foreground">
+                  No Container Runtime Reported on this Node
+                </h3>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Containers appear here once the agent reports runtime data for
+                  services on this node.
+                </p>
+                <div className="mt-4">
+                  <Button
+                    size="sm"
+                    nativeButton={false}
+                    render={<Link href="/projects" />}
+                  >
+                    Go to Projects
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="tk-enter overflow-x-auto border border-border bg-card">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border tk-label text-muted-foreground">
+                    <tr>
+                      <th className="px-4 py-3">Container</th>
+                      <th className="px-4 py-3">Service</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Restarts</th>
+                      <th className="px-4 py-3">Started</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {containers.map((c) => {
+                      const isRestarting = restartingServiceId === c.serviceId
+                      const detailHref: Route | undefined = c.projectId
+                        ? (`/projects/${c.projectId}/services/${c.serviceId}` as Route)
+                        : undefined
+
+                      return (
+                        <tr
+                          key={c.key}
+                          className="transition-colors hover:bg-muted/20"
+                        >
+                          <td className="px-4 py-3 font-mono font-medium text-foreground">
+                            {detailHref ? (
+                              <Link
+                                href={detailHref}
+                                className="transition-colors hover:text-primary hover:underline"
+                              >
+                                {c.name}
+                              </Link>
+                            ) : (
+                              c.name
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            {detailHref ? (
+                              <Link
+                                href={detailHref}
+                                className="inline-block bg-muted px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted/80 hover:text-primary hover:underline"
+                              >
+                                {c.serviceName}
+                              </Link>
+                            ) : (
+                              <span className="bg-muted px-2 py-0.5 font-mono text-xs">
+                                {c.serviceName}
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className="px-4 py-3"
+                            aria-label={`Status ${c.state}`}
+                          >
+                            <span className="inline-flex items-center gap-1.5 border border-border bg-muted/40 px-2 py-0.5 font-mono text-xs">
+                              <span
+                                className={cn("size-1.5", containerDotClass(c))}
+                              />
+                              <span>
+                                {c.state}
+                                {c.health ? ` · ${c.health}` : ""}
+                              </span>
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-foreground">
+                            {c.restartCount}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-muted-foreground">
+                            {c.startedAt
+                              ? new Date(c.startedAt).toLocaleString()
+                              : "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              {detailHref && (
+                                <Button
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  nativeButton={false}
+                                  render={<Link href={detailHref} />}
+                                  className="size-7 text-muted-foreground hover:text-foreground"
+                                  title="View service details"
+                                  aria-label="View service details"
+                                >
+                                  <ExternalLink className="size-3.5" />
+                                </Button>
+                              )}
+                              <Button
+                                size="icon-xs"
+                                variant="ghost"
+                                onClick={() =>
+                                  handleRestartService(c.serviceId)
+                                }
+                                disabled={isRestarting}
+                                className="size-7 text-muted-foreground hover:text-foreground"
+                                title="Restart service"
+                                aria-label="Restart service"
+                              >
+                                <RotateCw
+                                  className={cn(
+                                    "size-3.5",
+                                    isRestarting && "animate-spin text-primary"
+                                  )}
+                                />
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: Traefik Ingress & Configuration Manager */}
+        {activeTab === NODE_DETAIL_TAB.TRAEFIK && (
+          <NodeTraefikConfigView
+            node={node}
+            actorName={actorName}
+            onAuditLog={(action, target, details) => {
+              addAuditLog({
+                action,
+                category: "node",
+                actor: { name: actorName, type: "user" },
+                target,
+                details,
+                status: "success",
+              })
+            }}
+          />
+        )}
+      </motion.div>
+
+      <NodeLocationDialog
+        node={node}
+        open={locationDialogOpen}
+        onOpenChange={setLocationDialogOpen}
+      />
+
+      <DeleteNodeDialog
+        node={node}
+        open={deleteDialogOpen}
+        onOpenChange={setDeleteDialogOpen}
+        onConfirm={async (id, options) => {
+          await deleteNode(id, options)
+          window.location.assign("/nodes")
+        }}
+      />
+    </div>
+  )
+}

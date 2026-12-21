@@ -1,0 +1,143 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"github.com/ptkrisnaanggara/goploy/internal/testutil"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/ptkrisnaanggara/goploy/internal/api"
+	"github.com/ptkrisnaanggara/goploy/internal/events"
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+	"github.com/ptkrisnaanggara/goploy/internal/store"
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+)
+
+func setupSystemTestRouter(t *testing.T) (http.Handler, *orchestrator.Orchestrator, *sql.DB) {
+	database, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+
+	if err := store.Migrate(database); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	if err := store.SeedDefaultAdmin(context.Background(), database, "admin@goploy.local", "secret123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(database, bus, "test-master-token")
+	user, err := orch.Queries().GetUserByEmail(context.Background(), "admin@goploy.local")
+	if err != nil {
+		t.Fatalf("GetAdminUser failed: %v", err)
+	}
+	token := "test-admin-token-" + user.ID
+	orch.RegisterUserSession(token, user)
+
+	router := api.NewRouter(database, orch)
+
+	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" && r.Header.Get("Cookie") == "" && r.URL.Query().Get("token") == "" && r.Header.Get("X-No-Auth") != "true" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		router.ServeHTTP(w, r)
+	})
+
+	return testHandler, orch, database
+}
+
+func TestSystemVersionEndpoint(t *testing.T) {
+	router, _, database := setupSystemTestRouter(t)
+	defer database.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/version", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp api.SystemVersionResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode version response: %v", err)
+	}
+
+	if resp.CurrentVersion == "" {
+		t.Errorf("expected non-empty current version")
+	}
+	if resp.CheckedAt == "" {
+		t.Errorf("expected non-empty checkedAt")
+	}
+}
+
+func TestSystemVersionCheckEndpoint(t *testing.T) {
+	router, _, database := setupSystemTestRouter(t)
+	defer database.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/system/version/check", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp api.SystemVersionResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode version check response: %v", err)
+	}
+
+	if resp.CurrentVersion == "" {
+		t.Errorf("expected non-empty current version")
+	}
+	if resp.CheckedAt == "" {
+		t.Errorf("expected non-empty checkedAt")
+	}
+}
+
+func TestSystemUpdateIsTraefikOnly(t *testing.T) {
+	router, orch, database := setupSystemTestRouter(t)
+	defer database.Close()
+
+	if _, err := testutil.RegisterNode(orch, context.Background(), &goployv1.RegisterNodeRequest{NodeId: "node-worker-upd", Name: "Worker Update Test", IpAddress: "10.0.0.9"}); err != nil {
+		t.Fatalf("RegisterNode failed: %v", err)
+	}
+	post := func(target string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(api.SystemUpdateRequest{Target: target})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/system/update", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	w := post("traefik")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp api.SystemUpdateResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil || !resp.Success || len(resp.UpdatedComponents) != 1 {
+		t.Fatalf("unexpected response %+v (%v)", resp, err)
+	}
+
+	// The old targets are gone; GoPloy updates through /system/ota.
+	for _, target := range []string{"all", "agents", "control-plane", ""} {
+		if w := post(target); w.Code != http.StatusBadRequest {
+			t.Errorf("target %q: expected 400, got %d", target, w.Code)
+		}
+	}
+	// The per-node agent update endpoint is gone too.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/node-worker-upd/update", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK || rec.Code == http.StatusAccepted {
+		t.Fatalf("the old node update endpoint must not answer, got %d", rec.Code)
+	}
+}

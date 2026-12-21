@@ -1,0 +1,562 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-heading: var(--font-heading), var(--font-sans);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono), ui-monospace, monospace;
+  --text-xs: 0.78125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-2xl: 1.75rem;
+  --text-2xl--line-height: 2.25rem;
+  --ease-in: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in-out: cubic-bezier(0.2, 0, 0, 1);
+  --default-transition-duration: 120ms;
+  --default-transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  --animate-pulse: tk-pulse 2s cubic-bezier(0.2, 0, 0, 1) infinite;
+  --animate-ping: tk-pulse 2s cubic-bezier(0.2, 0, 0, 1) infinite;
+  --radius-xs: 0;
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-2xl: 0;
+  --radius-3xl: 0;
+  --radius-4xl: 0;
+  --shadow-2xs: none;
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+  --shadow-xl: none;
+  --shadow-2xl: none;
+  --shadow-inner: none;
+  --default-box-shadow: none;
+}
+
+:root {
+  --card: #ffffff;
+  --card-foreground: oklch(0.145 0 0);
+  --popover: #ffffff;
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: #db3e1f;
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.967 0.001 286.375);
+  --secondary-foreground: oklch(0.21 0.006 285.885);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: #db3e1f;
+  --chart-1: #db3e1f;
+  --chart-2: oklch(0.696 0.15 162.5);
+  --chart-3: oklch(0.65 0.16 35);
+  --chart-4: oklch(0.42 0.15 30);
+  --chart-5: oklch(0.75 0.14 45);
+  --radius: 0;
+  --sidebar: #ffffff;
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: #db3e1f;
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: #db3e1f;
+  --background: #ffffff;
+  --foreground: oklch(0.145 0 0);
+}
+
+.dark {
+  --background: #0b0c14;
+  --foreground: oklch(0.985 0 0);
+  --card: #0b0c14;
+  --card-foreground: oklch(0.985 0 0);
+  --popover: #0b0c14;
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: #db3e1f;
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.26 0.018 278.7); /* #22232d */
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.24 0.016 278.7); /* #1d1f27 */
+  --muted-foreground: oklch(0.708 0.015 278.7); /* #9ea0aa Cool Slate Silver */
+  --accent: oklch(0.24 0.016 278.7);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(1 0 0 / 12%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: #db3e1f;
+  --chart-1: #db3e1f;
+  --chart-2: oklch(0.696 0.15 162.5);
+  --chart-3: oklch(0.65 0.16 35);
+  --chart-4: oklch(0.42 0.15 30);
+  --chart-5: oklch(0.75 0.14 45);
+  --sidebar: #0b0c14;
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: #db3e1f;
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.24 0.016 278.7);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 12%);
+  --sidebar-ring: #db3e1f;
+}
+
+/*
+ * Flat tokens. Light is warm neutral, dark is slate. GoPloy terracotta is
+ * reserved for primary actions, links, focus, the active menu marker and the
+ * L corners on panels. Status colors stay separate from it.
+ */
+:root {
+  --tk-bg: #ffffff;
+  --tk-surface: #faf7f5;
+  --tk-line: #e7dfda;
+  --tk-line-strong: #d6ccc5;
+  --tk-fg: #171412;
+  --tk-fg-muted: #6b625c;
+  --tk-goploy: #c7512f;
+  --tk-goploy-hover: #a93f22;
+  --tk-goploy-tint: #fbeee9;
+  --tk-on-goploy: #ffffff;
+  --tk-ok: #2f7050;
+  --tk-warn: #8f6200;
+  --tk-danger: #b42318;
+  --tk-radius: 0px;
+  --tk-ease: cubic-bezier(0.2, 0, 0, 1);
+  --tk-dur-fast: 120ms;
+  --tk-dur-base: 180ms;
+  --tk-dur-slow: 240ms;
+}
+
+.dark {
+  --tk-bg: #020617;
+  --tk-surface: #162036;
+  --tk-card: #0f172a;
+  --tk-line: #1e293b;
+  --tk-line-strong: #334155;
+  --tk-fg: #f1f5f9;
+  --tk-fg-muted: #94a3b8;
+  --tk-goploy: #e07856;
+  --tk-goploy-hover: #e98d6e;
+  --tk-goploy-tint: #2a1a16;
+  --tk-on-goploy: #020617;
+  --tk-ok: #6fb592;
+  --tk-warn: #d7a550;
+  --tk-danger: #f97066;
+}
+
+:root,
+.dark {
+  --background: var(--tk-bg);
+  --foreground: var(--tk-fg);
+  --card: var(--tk-card, var(--tk-bg));
+  --card-foreground: var(--tk-fg);
+  --popover: var(--tk-card, var(--tk-bg));
+  --popover-foreground: var(--tk-fg);
+  --muted: var(--tk-surface);
+  --muted-foreground: var(--tk-fg-muted);
+  --secondary: var(--tk-surface);
+  --secondary-foreground: var(--tk-fg);
+  --accent: var(--tk-surface);
+  --accent-foreground: var(--tk-fg);
+  --border: var(--tk-line);
+  --input: var(--tk-line-strong);
+  --ring: var(--tk-goploy);
+  --primary: var(--tk-goploy);
+  --primary-foreground: var(--tk-on-goploy);
+  --destructive: var(--tk-danger);
+  --destructive-foreground: var(--tk-on-goploy);
+  --radius: var(--tk-radius);
+  --sidebar: var(--tk-card, var(--tk-bg));
+  --sidebar-foreground: var(--tk-fg);
+  --sidebar-primary: var(--tk-goploy);
+  --sidebar-primary-foreground: var(--tk-on-goploy);
+  --sidebar-accent: var(--tk-goploy-tint);
+  --sidebar-accent-foreground: var(--tk-fg);
+  --sidebar-border: var(--tk-line);
+  --sidebar-ring: var(--tk-goploy);
+  --chart-1: var(--tk-goploy);
+  --chart-2: var(--tk-fg-muted);
+  /* Hard-coded palette classes in shared components resolve to calm tones. */
+  --color-emerald-400: var(--tk-ok);
+  --color-emerald-500: var(--tk-ok);
+  --color-emerald-600: var(--tk-ok);
+  --color-amber-400: var(--tk-warn);
+  --color-amber-500: var(--tk-warn);
+  --color-amber-600: var(--tk-warn);
+  --color-rose-400: var(--tk-danger);
+  --color-rose-500: var(--tk-danger);
+  --color-red-400: var(--tk-danger);
+  --color-red-500: var(--tk-danger);
+  --color-sky-400: var(--tk-fg-muted);
+  --color-sky-500: var(--tk-fg-muted);
+  --color-blue-400: var(--tk-fg-muted);
+  --color-blue-500: var(--tk-fg-muted);
+  /* Anything that is not a status tone falls back to neutral. */
+  --color-purple-400: var(--tk-fg-muted);
+  --color-purple-500: var(--tk-fg-muted);
+  --color-purple-600: var(--tk-fg-muted);
+  --color-violet-400: var(--tk-fg-muted);
+  --color-violet-500: var(--tk-fg-muted);
+  --color-violet-600: var(--tk-fg-muted);
+  --color-indigo-400: var(--tk-fg-muted);
+  --color-indigo-500: var(--tk-fg-muted);
+  --color-indigo-600: var(--tk-fg-muted);
+  --color-cyan-400: var(--tk-fg-muted);
+  --color-cyan-500: var(--tk-fg-muted);
+  --color-cyan-600: var(--tk-fg-muted);
+  --color-teal-400: var(--tk-fg-muted);
+  --color-teal-500: var(--tk-fg-muted);
+  --color-teal-600: var(--tk-fg-muted);
+  --color-pink-400: var(--tk-fg-muted);
+  --color-pink-500: var(--tk-fg-muted);
+  --color-pink-600: var(--tk-fg-muted);
+  --color-fuchsia-400: var(--tk-fg-muted);
+  --color-fuchsia-500: var(--tk-fg-muted);
+  --color-fuchsia-600: var(--tk-fg-muted);
+  --color-lime-400: var(--tk-fg-muted);
+  --color-lime-500: var(--tk-fg-muted);
+  --color-lime-600: var(--tk-fg-muted);
+  --color-orange-400: var(--tk-warn);
+  --color-orange-500: var(--tk-warn);
+  --color-orange-600: var(--tk-warn);
+  --color-yellow-400: var(--tk-warn);
+  --color-yellow-500: var(--tk-warn);
+  --color-yellow-600: var(--tk-warn);
+  color: var(--tk-fg);
+}
+
+/* Links carry the GoPloy color. */
+a[class*="underline-offset"]:not([class*="text-destructive"]) {
+  color: var(--tk-goploy);
+}
+
+body {
+  background: var(--tk-bg);
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    @apply border-border outline-ring/50;
+    --tw-shadow: 0 0 #0000 !important;
+    --tw-shadow-colored: 0 0 #0000 !important;
+    --tw-inset-shadow: 0 0 #0000 !important;
+    --tw-inset-shadow-colored: 0 0 #0000 !important;
+  }
+  :where([class*="shadow"]):not(:focus-visible) {
+    box-shadow: none !important;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-heading {
+    letter-spacing: -0.02em;
+    word-spacing: 0.12em;
+  }
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-heading);
+  }
+  body {
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+  svg.lucide:not([class*="stroke-"]) {
+    stroke-width: 1.5;
+  }
+  svg.lucide:is(
+    [class~="size-5"],
+    [class~="size-6"],
+    [class~="size-7"],
+    [class~="size-8"],
+    [class~="size-9"],
+    [class~="size-10"],
+    [class~="size-12"],
+    [class~="size-14"],
+    [class~="size-16"]
+  ):not([class*="stroke-"]) {
+    stroke-width: 1.75;
+  }
+  html {
+    @apply font-sans;
+    scrollbar-gutter: stable;
+  }
+}
+
+@keyframes beam-dash {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+.animate-beam-dash {
+  animation: beam-dash 1.6s linear infinite;
+}
+
+/* SCROLLBAR: subtle, high-performance edge aesthetic */
+::-webkit-scrollbar {
+  @apply size-1.5;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-border transition-colors;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-muted-foreground/50;
+}
+
+/* Syntax Highlighter (Prism) Light & Dark Mode Tokens */
+@layer components {
+  .syntax-highlighter {
+    @apply font-mono leading-relaxed;
+  }
+}
+.syntax-highlighter .token.property,
+.syntax-highlighter .token.keyword,
+.syntax-highlighter .token.instruction,
+.syntax-highlighter .token.tag {
+  color: var(--primary);
+  font-weight: 600;
+}
+.syntax-highlighter .token.string {
+  color: #047857;
+}
+.dark .syntax-highlighter .token.string {
+  color: #34d399;
+}
+.syntax-highlighter .token.number,
+.syntax-highlighter .token.boolean {
+  color: #b45309;
+}
+.dark .syntax-highlighter .token.number,
+.dark .syntax-highlighter .token.boolean {
+  color: #fbbf24;
+}
+.syntax-highlighter .token.comment {
+  color: #71717a;
+  font-style: italic;
+}
+.dark .syntax-highlighter .token.comment {
+  color: #a1a1aa;
+  font-style: italic;
+}
+.syntax-highlighter .token.punctuation,
+.syntax-highlighter .token.operator {
+  color: #71717a;
+}
+.dark .syntax-highlighter .token.punctuation,
+.dark .syntax-highlighter .token.operator {
+  color: #a1a1aa;
+}
+.syntax-highlighter .token.variable,
+.syntax-highlighter .token.attr-name {
+  color: #6d28d9;
+}
+.dark .syntax-highlighter .token.variable,
+.dark .syntax-highlighter .token.attr-name {
+  color: #c084fc;
+}
+.syntax-highlighter .token.function,
+.syntax-highlighter .token.class-name {
+  color: #0369a1;
+}
+.dark .syntax-highlighter .token.function,
+.dark .syntax-highlighter .token.class-name {
+  color: #38bdf8;
+}
+.syntax-highlighter .token.error,
+.syntax-highlighter .token.important {
+  color: #dc2626;
+  font-weight: 600;
+}
+.dark .syntax-highlighter .token.error,
+.dark .syntax-highlighter .token.important {
+  color: #f87171;
+  font-weight: 600;
+}
+.syntax-highlighter .token.warning {
+  color: #d97706;
+}
+.dark .syntax-highlighter .token.warning {
+  color: #fbbf24;
+}
+.syntax-highlighter .token.info {
+  color: #059669;
+}
+.dark .syntax-highlighter .token.info {
+  color: #34d399;
+}
+.syntax-highlighter .token.date,
+.syntax-highlighter .token.time {
+  color: #64748b;
+}
+.dark .syntax-highlighter .token.date,
+.dark .syntax-highlighter .token.time {
+  color: #94a3b8;
+}
+.syntax-highlighter .token.url {
+  color: #2563eb;
+  text-decoration: underline;
+}
+.dark .syntax-highlighter .token.url {
+  color: #60a5fa;
+}
+
+/* Tables that run edge to edge inside a padded card keep their first and last
+ * cells aligned with the card's own padding. */
+.table-bleed th:first-child,
+.table-bleed td:first-child {
+  padding-left: 1.25rem;
+}
+.table-bleed th:last-child,
+.table-bleed td:last-child {
+  padding-right: 1.25rem;
+}
+@media (min-width: 640px) {
+  .table-bleed th:first-child,
+  .table-bleed td:first-child {
+    padding-left: 1.5rem;
+  }
+  .table-bleed th:last-child,
+  .table-bleed td:last-child {
+    padding-right: 1.5rem;
+  }
+}
+
+
+/* Tables and the sidebar read at 13px. */
+table,
+table td,
+table th,
+table .text-sm {
+  font-size: 13px;
+  line-height: 1.25rem;
+}
+
+/* Small uppercase label. */
+@utility tk-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Motion. Only state changes animate; reduced motion turns it all off. */
+@keyframes tk-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@keyframes tk-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@keyframes tk-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.tk-draw path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  animation: tk-draw 200ms var(--tk-ease) forwards;
+}
+
+/* Panels fade in and rise 4px; the stagger stops at the sixth. */
+@layer components {
+  .tk-enter {
+    animation: tk-rise var(--tk-dur-base) var(--tk-ease) backwards;
+  }
+  .tk-enter:nth-child(2) {
+    animation-delay: 30ms;
+  }
+  .tk-enter:nth-child(3) {
+    animation-delay: 60ms;
+  }
+  .tk-enter:nth-child(4) {
+    animation-delay: 90ms;
+  }
+  .tk-enter:nth-child(5) {
+    animation-delay: 120ms;
+  }
+  .tk-enter:nth-child(n + 6) {
+    animation-delay: 150ms;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

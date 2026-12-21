@@ -1,0 +1,101 @@
+// Package api implements the HTTP REST API and Server-Sent Events (SSE) router for GoPloy master,
+// providing handlers for authentication, services, deployments, metrics, nodes, and Traefik config.
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+)
+
+// HealthResponse represents health check status for load balancers.
+type HealthResponse struct {
+	Status   string `json:"status"`
+	Database string `json:"database"`
+}
+
+// PingResponse represents basic ping response payload.
+type PingResponse struct {
+	Message string `json:"message"`
+}
+
+// clientIPMiddleware injects the resolved client IP into the request context for audit logging.
+func clientIPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := extractRequestIP(r)
+		ctx := context.WithValue(r.Context(), orchestrator.ClientIPContextKey, ip)
+		ctx = context.WithValue(ctx, "client_ip", ip)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// NewRouter constructs and configures Chi router with middleware, public health checks, and API endpoints.
+func NewRouter(db *sql.DB, orch *orchestrator.Orchestrator) http.Handler {
+	r := chi.NewRouter()
+
+	r.Use(middleware.RequestID)
+	r.Use(corsMiddleware)
+	r.Use(clientIPMiddleware)
+	r.Use(middleware.Logger)
+	r.Use(middleware.Recoverer)
+
+	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+		status := "ok"
+		dbStatus := "connected"
+		statusCode := http.StatusOK
+
+		if err := db.PingContext(r.Context()); err != nil {
+			status = "unhealthy"
+			dbStatus = "disconnected"
+			statusCode = http.StatusServiceUnavailable
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_ = json.NewEncoder(w).Encode(HealthResponse{
+			Status:   status,
+			Database: dbStatus,
+		})
+	})
+
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(PingResponse{
+				Message: "pong",
+			})
+		})
+
+		if orch != nil {
+			registerPublicGitHubRoutes(r, orch)
+			registerAuthRoutes(r, orch)
+
+			r.Group(func(r chi.Router) {
+				r.Use(Authenticate(orch))
+
+				registerNodeRoutes(r, orch)
+				registerEventsRoutes(r, orch)
+				registerServiceRoutes(r, orch)
+				registerDeploymentRoutes(r, orch)
+				registerProjectRoutes(r, orch)
+				registerAuditLogRoutes(r, orch)
+				registerSettingsRoutes(r, orch)
+				registerMetricsRoutes(r, orch)
+				registerGitHubRoutes(r, orch)
+				registerBackupRoutes(r, orch)
+				registerSystemRoutes(r, db, orch)
+				registerRegistryRoutes(r, orch)
+				registerCronRoutes(r, orch)
+				registerIngressRoutes(r, orch)
+			})
+		}
+	})
+
+	return r
+}

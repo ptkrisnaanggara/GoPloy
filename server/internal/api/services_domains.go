@@ -1,0 +1,297 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+	"github.com/ptkrisnaanggara/goploy/internal/store/db"
+)
+
+// handleListServiceDomains returns all custom and preview domains assigned to a service.
+func handleListServiceDomains(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		domainsDB, err := orch.Queries().ListServiceDomains(r.Context(), id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ingress := "unknown"
+		if srv, err := orch.Queries().GetServiceByID(r.Context(), id); err == nil {
+			_, ingress = nodeIngress(r.Context(), orch, srv.NodeID)
+		}
+		res := make([]ServiceDomainResponse, 0, len(domainsDB))
+		for _, d := range domainsDB {
+			res = append(res, ServiceDomainResponse{
+				Ingress:       ingress,
+				ID:            d.ID,
+				Domain:        d.Domain,
+				SSL:           d.Ssl != 0,
+				Primary:       d.IsPrimary != 0,
+				Port:          d.Port,
+				Path:          d.Path,
+				InternalPath:  d.InternalPath,
+				TargetService: d.TargetService,
+				CreatedAt:     d.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+			})
+		}
+		RespondJSON(w, http.StatusOK, res)
+	}
+}
+
+// handleCreateServiceDomain binds an additional custom domain or routing path to a service.
+func handleCreateServiceDomain(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		srv, err := orch.Queries().GetServiceByID(r.Context(), id)
+		if err != nil {
+			RespondError(w, http.StatusNotFound, "service not found")
+			return
+		}
+		if refuseDomainWithoutIngress(w, r.Context(), orch, srv.NodeID) {
+			return
+		}
+
+		var req struct {
+			Domain        string `json:"domain"`
+			Port          int64  `json:"port"`
+			Path          string `json:"path"`
+			InternalPath  string `json:"internalPath"`
+			TargetService string `json:"targetService"`
+			SSL           *bool  `json:"ssl"`
+			Primary       bool   `json:"primary"`
+		}
+		if err := DecodeJSON(r, &req); err != nil {
+			RespondError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+
+		req.Domain = strings.TrimSpace(strings.ToLower(req.Domain))
+		if req.Domain == "" {
+			RespondError(w, http.StatusBadRequest, "domain is required")
+			return
+		}
+		if !isValidServiceDomain(req.Domain) {
+			RespondError(w, http.StatusBadRequest, "invalid domain format")
+			return
+		}
+		if req.Port < 0 || req.Port > 65535 {
+			RespondError(w, http.StatusBadRequest, "invalid port: must be between 1 and 65535")
+			return
+		}
+		if req.Port == 0 {
+			req.Port = 80
+		}
+		target, err := orchestrator.ResolveDomainTarget(srv, req.TargetService)
+		if err != nil {
+			RespondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.Path, req.InternalPath, err = normalizeDomainPaths(req.Path, req.InternalPath)
+		if err != nil {
+			RespondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sslVal := int64(1)
+		if req.SSL != nil && !*req.SSL {
+			sslVal = 0
+		}
+
+		existing, _ := orch.Queries().ListServiceDomains(r.Context(), id)
+		isPrimary := int64(0)
+		if req.Primary || len(existing) == 0 {
+			isPrimary = 1
+			_, _ = orch.DB().ExecContext(r.Context(), "UPDATE service_domains SET is_primary = 0 WHERE service_id = ?", id)
+		}
+
+		domID := "dom-" + randomHexID(8)
+		created, err := orch.Queries().CreateServiceDomain(r.Context(), db.CreateServiceDomainParams{
+			ID:              domID,
+			ServiceID:       id,
+			Domain:          req.Domain,
+			Ssl:             sslVal,
+			IsPrimary:       isPrimary,
+			Port:            req.Port,
+			Path:            req.Path,
+			InternalPath:    req.InternalPath,
+			CertificateType: "letsencrypt",
+			TargetService:   target,
+		})
+		if err != nil {
+			if isSQLiteUniqueErr(err) {
+				RespondError(w, http.StatusConflict, "domain already exists")
+				return
+			}
+			RespondError(w, http.StatusBadRequest, "failed to create domain")
+			return
+		}
+
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "create_service_domain",
+			TargetType: "service",
+			TargetID:   srv.ID,
+			TargetName: srv.Name,
+			Metadata: map[string]interface{}{
+				"domain":  req.Domain,
+				"primary": isPrimary == 1,
+			},
+		})
+
+		orch.RequestPlaceholderSync(srv.NodeID)
+		if srv.Status == "healthy" || srv.Status == "running" || srv.Status == "maintenance" {
+			_ = orch.SyncServiceRoutes(r.Context(), id)
+		}
+
+		warning := ""
+		name, ingress := nodeIngress(r.Context(), orch, srv.NodeID)
+		if ingress == "degraded" {
+			warning = fmt.Sprintf("Traefik on node %s is not running. %s will not receive traffic until it is back.", name, req.Domain)
+		}
+
+		dns := checkDomainDNS(r.Context(), created.Domain, serviceNodeIP(r.Context(), orch, srv.NodeID))
+
+		RespondJSON(w, http.StatusCreated, ServiceDomainResponse{
+			Ingress:       ingress,
+			Warning:       warning,
+			DNS:           &dns,
+			ID:            created.ID,
+			Domain:        created.Domain,
+			SSL:           created.Ssl != 0,
+			Primary:       created.IsPrimary != 0,
+			Port:          created.Port,
+			Path:          created.Path,
+			InternalPath:  created.InternalPath,
+			TargetService: created.TargetService,
+			CreatedAt:     created.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		})
+	}
+}
+
+// handleDeleteServiceDomain unbinds a domain and removes corresponding Traefik dynamic routing rules.
+func handleDeleteServiceDomain(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		domID := chi.URLParam(r, "domainId")
+		srv, err := orch.Queries().GetServiceByID(r.Context(), id)
+		if err != nil {
+			RespondError(w, http.StatusNotFound, "service not found")
+			return
+		}
+
+		var wasPrimary int64
+		_ = orch.DB().QueryRowContext(r.Context(), "SELECT is_primary FROM service_domains WHERE id = ? AND service_id = ?", domID, id).Scan(&wasPrimary)
+
+		_, err = orch.DB().ExecContext(r.Context(), "DELETE FROM service_domains WHERE id = ? AND service_id = ?", domID, id)
+		if err != nil {
+			RespondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		if wasPrimary == 1 {
+			_, _ = orch.DB().ExecContext(r.Context(), "UPDATE service_domains SET is_primary = 1 WHERE id = (SELECT id FROM service_domains WHERE service_id = ? LIMIT 1)", id)
+		}
+
+		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
+			Action:     "delete_service_domain",
+			TargetType: "service",
+			TargetID:   srv.ID,
+			TargetName: srv.Name,
+			Metadata: map[string]interface{}{
+				"domainId": domID,
+			},
+		})
+
+		orch.RequestPlaceholderSync(srv.NodeID)
+		if srv.Status == "healthy" || srv.Status == "running" || srv.Status == "maintenance" {
+			_ = orch.SyncServiceRoutes(r.Context(), id)
+		}
+
+		RespondJSON(w, http.StatusOK, map[string]bool{"success": true})
+	}
+}
+
+// handleSetServiceDomainPrimary designates a specific domain as the canonical primary domain.
+func handleSetServiceDomainPrimary(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		domID := chi.URLParam(r, "domainId")
+
+		_, _ = orch.DB().ExecContext(r.Context(), "UPDATE service_domains SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE service_id = ?", domID, id)
+		if srv, err := orch.Queries().GetServiceByID(r.Context(), id); err == nil {
+			orch.RequestPlaceholderSync(srv.NodeID)
+			if srv.Status == "healthy" || srv.Status == "running" || srv.Status == "maintenance" {
+				_ = orch.SyncServiceRoutes(r.Context(), id)
+			}
+		}
+
+		RespondJSON(w, http.StatusOK, map[string]bool{"success": true})
+	}
+}
+
+// normalizeDomainPaths validates a domain's routed path prefix and the path the service sees in
+// its place. Both default to "/"; trailing slashes are dropped.
+func normalizeDomainPaths(path, internalPath string) (string, string, error) {
+	norm := func(label, p string) (string, error) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return "/", nil
+		}
+		if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "`\"? #") {
+			return "", fmt.Errorf("invalid %s: must start with / and contain no spaces, quotes, ? or #", label)
+		}
+		if p = strings.TrimRight(p, "/"); p == "" {
+			return "/", nil
+		}
+		return p, nil
+	}
+	path, err := norm("path", path)
+	if err != nil {
+		return "", "", err
+	}
+	internalPath, err = norm("internalPath", internalPath)
+	if err != nil {
+		return "", "", err
+	}
+	return path, internalPath, nil
+}
+
+// serviceNodeIP is the address a domain should point at for a service on nodeID.
+func serviceNodeIP(ctx context.Context, orch *orchestrator.Orchestrator, nodeID string) string {
+	node, err := orch.Queries().GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(node.PublicIp); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(node.IpAddress)
+}
+
+// handleCheckServiceDomainDNS looks up a domain and reports where it points compared with the
+// service's node. It changes nothing.
+func handleCheckServiceDomainDNS(orch *orchestrator.Orchestrator) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		srv, err := orch.Queries().GetServiceByID(r.Context(), chi.URLParam(r, "id"))
+		if err != nil {
+			RespondError(w, http.StatusNotFound, "service not found")
+			return
+		}
+		var req struct {
+			Domain string `json:"domain"`
+		}
+		if err := DecodeJSON(r, &req); err != nil {
+			RespondError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		domain := strings.TrimSpace(strings.ToLower(req.Domain))
+		if !isValidServiceDomain(domain) {
+			RespondError(w, http.StatusBadRequest, "invalid domain format")
+			return
+		}
+		RespondJSON(w, http.StatusOK, checkDomainDNS(r.Context(), domain, serviceNodeIP(r.Context(), orch, srv.NodeID)))
+	}
+}

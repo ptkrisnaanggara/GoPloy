@@ -1,0 +1,421 @@
+# Manual testing checklist
+
+Live verification log for GoPloy on a real cluster (master + external
+workers; four nodes since 2026-12-21). Each entry records what was
+exercised against running servers, not just unit tests. Update the date and result when an area is retested; a pass
+older than the code it covered is a claim, not evidence.
+
+Status key: ✅ pass · ❌ fail (issue linked) · ⚠️ partial · ⬜ not tested yet ·
+🙋 needs a human with a real device or account (maintainer manual test)
+
+Last full pass: 2026-12-18, cluster on `dev+8fff3a4`, Traefik v3.8.3.
+Latest partial pass: 2026-12-21, four-node cluster on
+`nightly+7cbd528`: node disk prune on the demo node reported
+6,154,321,816 bytes reclaimed and disk usage fell by the same
+amount, with every container and volume still present (#191); an
+operator-set node name survived an agent restart (#190); Compose
+restart count partial — containers now match their service, but
+samples drop in and out between polls so multi-container stacks
+rarely report every container at once (#171). Earlier the same day
+on `nightly+6a90f79`: placeholder page including the router-name
+fix on the node that broke (#176), inline Compose domain target
+(#182), Traefik version display and upgrade refusal (#162), avatar
+upload after the migration repair (#165), automatic node country
+location (#102). Earlier the same day on
+`nightly+8db95ea`: placeholder page (partial, #176 reopened), inline
+Compose domain target, Traefik upgrade refusal. Earlier the same day on `nightly+403a9c3`
+(v0.4.0): third worker joined, project editing, node OS logo, node
+detail honesty, code editor scroll, Traefik upgrade confirmation,
+compose own-network routing; avatar upload failed on this cluster
+(#165, migration number collision). Previous partial
+pass: 2026-12-19, cluster on `dev+6d218fc` (registry credentials,
+autoscaling retest, canonical route retest, password change, CLI
+reset-password, honest control-plane labels, stable release images).
+Latest manual check: 2026-12-19, passkey with real Bitwarden confirmed working by the maintainer (#144), and the
+compose-from-git default path retested live on `nightly+febf185` (#147).
+
+## Deploy sources
+
+- ✅ Deploy from GitHub via the connected GitHub App, including the repo
+  picker listing synced repositories (2026-12-18, #56)
+- ✅ Clone a private repository with a short-lived installation token; token
+  absent from logs (2026-12-18)
+- ✅ Deploy from a Dockerfile / public git URL
+- ✅ Deploy a prebuilt image
+- ✅ Deploy a Compose stack, including multi-container stacks with a database
+- ✅ Compose stack from a git repository with the compose path set
+  explicitly: clone, build from the repository compose file, container
+  healthy, health endpoint answering, disposable service removed after
+  (2026-12-19, #142)
+- ✅ Compose-from-git with no compose path set: created the way the
+  console creates it (type `docker-compose`, no path), the agent
+  auto-detects the repository compose file, builds, and the stack goes
+  live healthy; disposable service removed after (2026-12-19, #147).
+  The first fix missed the console's `docker-compose` type name and the
+  live retest caught it before this passed.
+- ✅ Pull an image from a private registry with stored credentials:
+  image absent locally, pull authenticated, deployment live, image
+  present afterwards (2026-12-19)
+- ✅ Wrong registry credentials fail the deployment fast with the real
+  error as the headline: "pull failed ... 401 Unauthorized", no
+  health-check timeout, no misleading no-such-container message
+  (retested 2026-12-19, #117)
+- ✅ Cancel a running build and queued deployments (#31)
+- ✅ Watch paths and tag triggers are stored and validated (#30);
+  ⬜ watch-path filtering proven against a real webhook push
+
+## Auto-deploy
+
+- ✅ On push: deployment starts automatically, live in ~36s (2026-12-18)
+- ✅ On tag: push without a tag does not deploy; pushing a matching tag
+  deploys in ~37s (2026-12-18)
+- ❌ Fresh GitHub Apps were born with a webhook URL that 404s, so
+  auto-deploy never fired until the URL was corrected by hand (#81, fixed
+  in code, needs a fresh-app retest)
+- ✅ After a tag deploy the service branch field stays on its branch;
+  the tag is recorded on the deployment only (2026-12-18, #85)
+
+## Domains and ingress
+
+- ✅ Domain with automatic HTTPS via Let's Encrypt
+- ✅ Compose service domains target a chosen container and port; two domains
+  on one stack can point at different containers (2026-12-18, #41)
+- ✅ Unknown compose target and target on a non-Compose service are rejected
+- ✅ Custom SSL certificate type removed instead of stored-but-unused
+  (2026-12-18, #80)
+- ✅ Worker joins a host whose 80/443 are taken, via `--no-traefik`;
+  preflight failure message suggests the flag; `--enable-traefik` on a
+  worker that already has Traefik is a safe no-op (2026-12-18, #42)
+- ⬜ Full cutover `--no-traefik` → `--enable-traefik` on a live host
+- ⚠️ Domain behaviour on a node without Traefik: not-routed status and
+  API rejection landed in code; live cutover proof still pending
+- ✅ Fleet RAM total is reported correctly across nodes (#43)
+- ✅ Domain path routing restricts paths and strips the prefix: a
+  domain with path `/api` and `internalPath` `/` served `/api/` from
+  the app root, `/other` and `/` returned 404 from the ingress, and
+  `internalPath` persisted across reload (2026-12-19, #112; Compose
+  services ignore domain paths by design).
+- ✅ Maintenance mode on a live domain: enabling returns 503 on the
+  canonical and custom domains, disabling restores 200 and healthy
+  status (2026-12-18)
+- ✅ Compose service with its own bridge network and a domain targeting
+  its web container: container attached to both its own network and
+  `goploy-network` on deploy, domain answered 200 instead of 502;
+  disposable service removed after (2026-12-21, #157)
+- ✅ Domain passed inline at Compose service creation gets its target
+  or is refused: a single-service stack stores that container as
+  targetService, a multi-service stack without a target is refused
+  with the services to choose from (2026-12-21, #182; the earlier
+  same-day failure generated a route to a container that does not
+  exist and returned 502 while the service reported healthy)
+- ✅ Placeholder page for domains nothing is serving: undeployed and
+  stopped domains answer 503 with Retry-After and noindex naming only
+  the domain, JSON clients get JSON, the ACME challenge path is left
+  to Traefik, a live service outranks it, and the GoPloy credit can be
+  hidden from settings. The page is plain white with the GoPloy mark,
+  the domain in monospace and a stopped/undeployed state line, no
+  dark variant. Router names are unique per domain: on the node whose
+  services carry an explicit dotted sslip.io domain, a new service's
+  domain answered the placeholder before deploy and 200 after, where
+  new routes previously stopped loading (2026-12-21, #176)
+- ✅ WebSocket behind a GoPloy domain: upgrade handshake returns 101 and
+  an echo frame round-trips through the ingress (2026-12-18)
+- ✅ Large upload through the ingress: 50 MB POST body received intact
+  (2026-12-18)
+
+## Deployments
+
+- ✅ Manual rollback to a previous deployment, ~10s, no non-200 responses
+  observed during the swap; roll-forward likewise (2026-12-18)
+- ✅ Automatic rollback on health-check failure restores the previous
+  env snapshot: a deploy broken by an env change failed its health
+  check, the rollback deployment passed health check and went live,
+  env values were restored to the previous snapshot, service status
+  ended healthy, and no further deployments looped (2026-12-19, #113).
+- ✅ Concurrent deploys to the same service queue serially instead of
+  colliding: three parallel triggers ran one after another, each
+  superseding the previous, final deployment live (2026-12-18)
+- ✅ Env change auto-redeploys without a manual deploy: new value was
+  serving about 25s after the env update (2026-12-18)
+- ✅ Agent restarted mid-build: deployment is reconciled to failed with an
+  honest log line instead of hanging until timeout (2026-12-18)
+- ✅ Drain before update and graceful shutdown
+- ✅ Terminal and exec into Compose services by short service name,
+  including custom `container_name` (2026-12-18, #49)
+- ✅ Environment variables and secrets reach the container, masked in API
+- ✅ Raw `.env` editor accepts `export KEY=value` lines (code landed
+  2026-12-18, #85)
+- ✅ Cron jobs run on schedule; failing commands record exit codes
+- ✅ Autoscaling starts and stops real containers and the count
+  converges to the replicas field: under a 2-core burn replicas 2
+  settled at exactly 2 containers after one rolling-overlap sample,
+  and back at replicas 1 it settled at exactly 1 within ~10s;
+  containers never exceeded maxReplicas (retested 2026-12-19, #116)
+- ✅ A superseded deployment no longer outranks the live one: after
+  redeploying a different image the canonical domain served the new
+  version within ~10s and kept serving it on every check for two
+  minutes; the old container stays only as rollback retention
+  (retested 2026-12-19, #119)
+- ✅ Replicas > 1: traffic spreads across replicas (30 requests split
+  10/11/9), scale back down to 1 works, and a killed replica leaves
+  the load-balancer rotation: 30/30 requests returned 200 after one
+  of three replicas was killed, and again 30/30 after 15s
+  (2026-12-19, #111)
+
+## Resource limits
+
+- ✅ CPU/RAM limits are applied to the container and survive redeploy
+- ✅ CPU limit enforced under load: 0.25 core held at ~25% of one core
+  across repeated samples (2026-12-18)
+- ✅ Memory limit enforced: allocation past 128 MB is OOM-killed, no swap
+  escape (2026-12-18)
+- ✅ OOM kills are visible: `oomKills` counted, `lastOomAt` carries the
+  real kill time, warning on the overview, and service metrics are real
+  samples at real times, newest seconds old (2026-12-18, #86)
+
+## Nodes and updates
+
+- ✅ Worker enrollment over mTLS with one-time token and CA fingerprint
+  pinning; external worker verified (2026-12-17)
+- ✅ Third worker joined the production cluster over mTLS, ingress
+  restricted to that worker's address, node online with agent and
+  Traefik healthy (2026-12-21)
+- ✅ Node OS shown as logo only in card and table lists, full OS name
+  in the logo tooltip; node detail shows logo plus full OS text
+  (2026-12-21, #159)
+- ✅ Node detail has no duplicated Agent Report tab and no invented
+  load average or hardcoded health/transport claims; Agent & Engine
+  card shows agent version, Docker Engine version, kernel, heartbeat,
+  and network rx/tx (2026-12-21, #160)
+- ✅ Traefik upgrade opens a confirmation dialog stating the pinned
+  image pull, container recreate, and brief ingress interruption, and
+  can be cancelled; an upgrade the agent never received is refused
+  (offline agent 409, rejected dispatch 502, audit only after the
+  agent accepts, verified from deployed code and tests, not by
+  killing a production agent); the node's running Traefik version is
+  reported next to the pinned one on every node
+  (`GET /nodes/{id}/traefik/version`, 2026-12-21, #162)
+- ✅ Nodes are placed automatically at the country of their public
+  IP, resolved on the master from the bundled offline database:
+  every node reported `locationSource: auto` with its country, and
+  the console cards show the country name with no manual placement
+  (2026-12-21, #102)
+- ✅ An operator-set node name survives its agent registering again:
+  all four nodes renamed, the demo node's agent restarted, and the
+  name was still the operator's afterwards. The deploy that carried
+  the fix had already reverted three names before the new master
+  was answering, so they were set once more (2026-12-21, #190)
+- ✅ Node disk prune removes dangling images and build cache and
+  reports real numbers: on the demo node the agent reported 40
+  images deleted and 6,154,321,816 bytes reclaimed (5,997,910,463
+  of it build cache), disk usage fell from 32,050,221,056 to
+  25,897,398,272 bytes, and the container and volume lists were
+  identical before and after, every service healthy
+  (2026-12-21, #191)
+- ✅ Commit-based build identity on master and agents; update check against
+  the upstream branch
+- ✅ One-click OTA update of a two-node cluster, worker before master,
+  snapshot first, Traefik not restarted (2026-12-18)
+- ✅ Incoming commit titles shown before updating: 17 titles listed by
+  the version check before the OTA (2026-12-18)
+- ✅ Login session survives a server restart: the same token was
+  accepted after restarting the server container (2026-12-18, #78)
+- ✅ Compose service status recovers after an agent outage: with each
+  agent stopped for 35s in turn, Compose services went unhealthy and
+  returned to healthy on their own within about 20s of reconnect,
+  no redeploy, domains answering throughout (2026-12-18, #92)
+- ⚠️ Stable release images are public and pullable without login, and
+  the v0.3.1 server image boots standalone with `/health` answering
+  200; the installer refuses switching a recorded channel, combining
+  `--version` with `--nightly`, and a malformed `--version`
+  (2026-12-19, #127/#129). A full stable install on a fresh host is
+  not tested yet
+- ⬜ Updating a stable cluster from the console by pulling release
+  images: needs a stable cluster and a release newer than the one it
+  runs (#130)
+- ⬜ Manual rollback of an OTA cluster update
+- ⬜ Uninstall / unenroll a worker on a disposable host
+- ⬜ Move a service from one node to another (planned pain point for v1;
+  stateless services only)
+
+## Backup and restore
+
+- ✅ Cluster snapshot to S3-compatible storage (R2) with checksum
+- ✅ Snapshot restore: state returns, login and settings intact
+- ✅ Per-service volume backup and restore (#33)
+- ✅ Host reboot: agent, Traefik, and services recover on their own
+- ✅ External backup (restic) restore proven against a real snapshot,
+  database integrity check clean (2026-12-18)
+
+## Accounts and security
+
+- ✅ Invite flow end to end: invited member accepted, logged in,
+  listed services, was refused an admin-only action with 403, and
+  reusing the invite token was rejected (2026-12-19)
+- ✅ Avatar upload on a cluster that already consumed migration version
+  18 before `user_avatars` existed: after the repair migration a
+  valid PNG uploads with 200, the stored avatar is served back as a
+  re-encoded JPEG, a non-image is rejected with 400, and deleting
+  returns 204 with no avatar left behind (2026-12-21, #165)
+- ✅ Expired invite is rejected with "This invitation has expired"
+  (2026-12-19)
+- ✅ Password change: wrong current password rejected, old password
+  stops working, new password works, other existing sessions are
+  revoked (401) while the changing session stays signed in
+  (retested 2026-12-19, #118)
+- ✅ CLI reset-password: `goploy-server user reset-password <email>
+  --generate` resets the password, signs out all sessions, and the
+  generated password logs in while the old one is rejected; unknown
+  email and missing arguments fail with clear errors, and without a
+  terminal or --generate it refuses instead of reading a password
+  from stdin (2026-12-19, #120)
+- ✅ Audit log records deploys, snapshots, restores, setting changes
+- ⬜ TOTP two-factor login end to end with a real code
+- ✅ Passkey ceremonies against a software authenticator shaped like
+  Bitwarden's (ES256, "none" attestation, discoverable, user verified,
+  backup flags, no attachment) in automated tests, not a live browser:
+  register, sign in as the credential's owner rather than the first
+  user, bare credential id refused, unregistered credential refused,
+  signature from another key refused, user handle naming someone else
+  refused, challenge used once and expiring, one user cannot list,
+  finish or delete another's passkey (2026-12-19, #144)
+- ✅ Universal passkey ceremony with no attachment restriction, like
+  other websites: the browser offers the authenticators it has, and
+  real Bitwarden is confirmed working by the maintainer
+  (2026-12-19, #144)
+- ✅ GitHub App private key, webhook secret, and client secret stored
+  encrypted at rest; repository sync still works (2026-12-18, #84)
+- ✅ Creating a service on an unregistered node is refused (code landed
+  2026-12-18, #85)
+- ✅ Session revocation: deleting another login session kills its token
+  immediately (401) while the current session keeps working; logout
+  likewise (2026-12-18)
+
+## Console
+
+- ✅ Mobile layout with bottom tab bar (desktop verified; phone viewport
+  checked by hand)
+- ✅ No hardcoded status cards: DNS instructions and master-daemon cards
+  removed, replaced with one honest DNS hint (#50)
+- ✅ GitHub App connect return flow reports success with account and repo
+  count (#53)
+- ✅ Project name, slug, description, and environment editable; a slug
+  conflict returns the server's 409 (2026-12-21, #158)
+- ✅ Traefik config code editor scrolled to the bottom of a file with
+  the line-number gutter and code staying aligned in one scroll
+  container (2026-12-21, #161)
+
+## Installer and first run
+
+- ✅ Fresh install on a clean host; master agent enrolls over mTLS
+  automatically during install (2026-12-17)
+- ✅ Existing stateful services migrated in as GoPloy services with bind
+  mounts to their previous data, data intact after cutover (2026-12-17)
+- ⚠️ Non-interactive install needs the public/private IP environment set,
+  otherwise it prompts on a tty and fails headless
+- ✅ Console reachable over HTTPS with a certificate issued for its domain
+
+## Service types and storage
+
+- ✅ Image service with a persistent volume and bind mount; data survives
+  redeploy
+- ✅ Multi-port publishing, including UDP and TLS ports alongside HTTP
+- ✅ One host port already in use drops only that binding and says so
+  in the deployment log, keeping the other mappings live
+  (retested 2026-12-19 on a clean stable install, #37)
+- ⚠️ Database services (Postgres, MySQL, Redis, Mongo) create containers
+  and volumes; early builds failed them with an HTTP health probe against
+  the database port (#10)
+- ✅ Compose stack with database, queue worker, and scheduler containers
+  running as one service
+- ✅ Deleting a service removes its containers and routes; foreign
+  containers with a matching slug are left alone (#1)
+- ✅ Redeploy keeps the service healthy and the domain answering
+
+## Observability
+
+- ⚠️ Restart count and last exit per container: Compose containers
+  now match their service and report restartCount, exitCode,
+  startedAt and oomKilled, and single-container and four-container
+  stacks reported every container on every poll. But samples drop
+  in and out: over five polls 20 seconds apart a six-container
+  stack reported 4–5 containers, a three-container stack 1–2, and
+  one single-container service reported none on three polls, while
+  Docker showed every container running throughout
+  (2026-12-21, #171)
+
+- ✅ Container logs readable from the console and API
+- ✅ Service metrics returned (freshness questioned in #86)
+- ✅ Deployment history with status transitions queued → building →
+  deploying → live, and honest failure states
+- ⚠️ Cancelled deployment history disappears when the service is deleted
+- ✅ Node list shows online state, ingress status, and per-node resources
+
+## Notifications and integrations
+
+- ⚠️ Notification channel configuration is stored; a test send to a real
+  Discord/Telegram webhook has not been proven end to end
+- ✅ GitHub App installation syncs repositories across personal and
+  organization accounts
+- ✅ Repository picker in the create-service dialog lists the synced
+  repositories per account (#56)
+- ✅ Build cache reuse and invalidation: second build of the same repo
+  hit the layer cache (35s against 81s, 2026-12-18); changing a
+  dependency file copied into the image produced a new image with the
+  new content on redeploy, no stale layer (2026-12-19)
+- ⬜ GitLab, Bitbucket, or Gitea providers (not implemented)
+
+## Validation and honesty checks
+
+- ✅ Negative or absurd CPU/RAM limits are rejected with a clear error
+  (retested 2026-12-19 on a clean stable install, #15)
+- ✅ Invalid cron schedules are rejected with the field and bounds named
+  (retested 2026-12-19 on a clean stable install, #16)
+- ✅ Trigger type and tag pattern are validated; invalid values rejected
+- ✅ Unknown compose domain target rejected with a clear error
+- ✅ No hardcoded status anywhere it was checked: version identity,
+  ingress badge, and update availability all come from real state; the
+  cards that did not were removed (#50)
+
+
+## Still to test
+
+Automatable, just not done yet:
+
+- ⬜ Watch-path filtering against a real webhook push: a push touching
+  only unwatched paths must not deploy
+- ⬜ Full `--no-traefik` → `--enable-traefik` cutover on a live host,
+  including the downtime window and certificate issuance
+- ⬜ Uninstall and unenroll a worker on a disposable host; master shows
+  the node gone and its routes removed
+- ⬜ Node goes offline mid-deployment and comes back; deployment state
+  reconciles honestly
+- ⬜ Disk full on a node during a build: failure is reported, other
+  services keep running
+- ⬜ Scheduled backup actually firing on its schedule and retention
+  pruning old snapshots
+- ⬜ Certificate renewal near expiry, and recovery when ACME fails
+- ⬜ Monorepo service built from a subdirectory; git submodules in the
+  cloned repository
+- ⬜ Notification delivery to a real Discord and Telegram webhook on
+  deploy success and failure
+- ⬜ ARM64 node joining the cluster and running a service
+- ⬜ IPv6-only or dual-stack host behaviour
+
+Needs a human (🙋 maintainer manual test):
+
+- 🙋 Removing a passkey in the console; the universal ceremony itself
+  is already confirmed with real Bitwarden 2026-12-19 (#144)
+- 🙋 TOTP two-factor enrolment with a real authenticator app, login with
+  a live code, and recovery when the code is wrong
+- 🙋 Mobile console on a real phone: bottom tab bar, dialogs, terminal,
+  and forms at phone width
+- 🙋 Fresh GitHub App creation from scratch in a browser, confirming the
+  webhook registers at the served URL and auto-deploy fires without any
+  manual correction (#81 retest)
+- 🙋 Login session surviving an OTA update in a real browser (API-level
+  restart survival proven 2026-12-18, #78)
+- 🙋 Domain pointing from a registrar the maintainer controls, DNS
+  verification state turning green honestly
+- 🙋 Install on a brand-new VPS from the public instructions only,
+  following them literally as a new user would

@@ -1,0 +1,88 @@
+---
+title: "Quickstart"
+description: "Install the GoPloy master, add an agent node, and deploy your first application."
+---
+
+## Requirements
+
+- A Linux server, x86_64 or arm64, with root access. Ubuntu, Debian,
+  Rocky Linux and Arch are the tested families.
+- 1 CPU and 1 GB RAM is enough for the master; agent nodes need less. Your
+  applications need whatever they need on top of that.
+- Ports:
+  - `80/tcp` and `443/tcp` on every node that serves traffic (Traefik). An agent node can
+    join without them using `--no-traefik`; see [Managing Nodes](/guides/nodes).
+  - `3000/tcp` on the master for the console, until you put it behind a domain
+  - `50051/tcp` on the master for agents. The connection is mutual TLS,
+    but limit it to your agent node IPs or a private network where you can.
+
+Docker does not need to be pre-installed; the installer sets it up.
+
+## 1. Install the master
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash
+```
+
+The installer pulls the images of the latest release from GHCR and
+starts Traefik, `goploy-server`, `goploy-agent` and `goploy-console` from
+`/opt/goploy`. Add `--version v0.3.1` to pin a release. To follow `main`
+instead, add `--nightly`: the installer then clones the repository and
+builds on the node. The installer asks for an admin email and password — press Enter at the password
+prompt to generate a random one. When it finishes it prints the console
+URL and the admin credentials. Save the password; it is shown once.
+
+<Note>
+  The nightly channel builds from source, which takes a few minutes on a
+  small VPS. That is the installer working, not hanging.
+</Note>
+
+## 2. Open the console
+
+Go to `http://<SERVER_IP>:3000` and sign in with the admin account from
+the installer. You should see the master node online with live CPU, RAM
+and network metrics.
+
+## 3. Add an agent node (optional)
+
+One server is enough to start. To spread workloads across more machines,
+open **Nodes → Add Node** in the console and run the command it gives
+you on the new server. It looks like this:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | bash -s -- --agent \
+  --token <TOKEN> --ca-fingerprint <SHA256> --master <MASTER_IP>:50051
+```
+
+The token works once and expires after an hour. The fingerprint tells
+the agent which master to trust. The agent dials out to the master on
+its own, with no inbound ports and no SSH access needed on the agent node.
+Within a few seconds the node shows as **Online** in the console.
+
+## 4. Deploy your first service
+
+1. In the console, create a project, then **New Service**.
+2. Pick a source: a Git repository (branch and Dockerfile path), a
+   Compose stack, or a pre-built image such as `nginx:alpine` or
+   `ghcr.io/your-org/api:v1.0.0`.
+3. Set the port your application listens on inside the container.
+4. Click **Deploy**.
+
+The new container starts beside the old one and only receives traffic
+after its health check passes. Build and runtime logs stream live in
+the console. See the [Deployments guide](/guides/deployments) for
+environment variables, private registries and rollbacks.
+
+## 5. Add a domain
+
+1. Point a DNS `A` record for your domain (e.g. `app.example.com`) at
+   the public IP of the node hosting the service.
+2. In the service's **Domains** tab, add the domain and save.
+
+Traefik requests a Let's Encrypt certificate automatically and serves
+the domain over HTTPS once DNS resolves.
+
+## Removing a node or GoPloy
+
+Remove an agent node from **Nodes**, or uninstall a machine with
+`install.sh --uninstall`. See [Removing GoPloy](/guides/uninstall).

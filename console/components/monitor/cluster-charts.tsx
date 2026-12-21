@@ -1,0 +1,469 @@
+"use client"
+
+import * as React from "react"
+import { Activity, ArrowDownRight, ArrowUpRight } from "lucide-react"
+
+import { TelemetryChart } from "@/components/monitor/telemetry-chart"
+import { Button } from "@/components/ui/button"
+import { ClusterNode } from "@/types/platform"
+import { sumTotalMemoryGb } from "@/lib/adapters"
+import { useClusterMetrics } from "@/hooks/use-monitoring"
+
+const CLUSTER_METRICS_POLL_MS = 10_000
+import {
+  buildChartArea,
+  buildChartLine,
+  getChartCoordinates,
+} from "@/lib/chart"
+import { cn } from "@/lib/utils"
+
+interface ClusterChartsProps {
+  nodes: ClusterNode[]
+  isStreaming?: boolean
+}
+
+type TimeRange = "15m" | "1h" | "6h" | "24h"
+
+interface MetricPoint {
+  time: string
+  cpu: number
+  ramGb: number
+  ramPercent: number
+  rxMb: number
+  txMb: number
+  diskPercent: number
+}
+
+
+export function ClusterCharts({
+  nodes,
+  isStreaming = true,
+}: ClusterChartsProps) {
+  const [range, setRange] = React.useState<TimeRange>("1h")
+  const [data, setData] = React.useState<MetricPoint[]>([])
+  const [hoverIndex, setHoverIndex] = React.useState<number | null>(null)
+
+  const { data: clusterMetrics, isPending: isMetricsPending } =
+    useClusterMetrics(range, isStreaming)
+
+  React.useEffect(() => {
+    if (clusterMetrics && clusterMetrics.length > 0) {
+      const totalMem = sumTotalMemoryGb(nodes)
+      const mapped: MetricPoint[] = clusterMetrics.map((p) => {
+        const d = new Date(p.time)
+        const timeStr = !isNaN(d.getTime())
+          ? d.toTimeString().slice(0, 5)
+          : p.time
+        const ramPercent =
+          p.memoryPercent ||
+          Math.min(100, Math.round((p.memory / (totalMem * 1024)) * 100))
+        let ramGb = Number((p.memory / 1024).toFixed(1))
+        if (totalMem > 0 && ramGb > totalMem && ramPercent > 0) {
+          ramGb = Number(((totalMem * ramPercent) / 100).toFixed(1))
+        }
+        const rxMb = Number((p.networkRx / 1024).toFixed(1))
+        const txMb = Number((p.networkTx / 1024).toFixed(1))
+        const diskPercent = p.diskPercent ?? 0
+        return {
+          time: timeStr,
+          cpu: Math.max(0, Math.min(100, Math.round(p.cpu * 10) / 10)),
+          ramGb,
+          ramPercent,
+          rxMb,
+          txMb,
+          diskPercent,
+        }
+      })
+      if (mapped.length > 0) {
+        setData(mapped)
+      }
+    }
+  }, [clusterMetrics, nodes])
+
+  const handleRangeChange = (newRange: TimeRange) => {
+    setRange(newRange)
+  }
+
+  const totalCapacityGb = sumTotalMemoryGb(nodes)
+
+  // Samples with a non-finite value are shown as 0, never as an invented figure.
+  const sanitizedData = React.useMemo(() => {
+    const num = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? v : 0
+    return data.map((d) => ({
+      ...d,
+      cpu: num(d.cpu),
+      ramGb: num(d.ramGb),
+      ramPercent: num(d.ramPercent),
+      rxMb: num(d.rxMb),
+      txMb: num(d.txMb),
+      diskPercent: num(d.diskPercent),
+    }))
+  }, [data])
+
+  // Active or hovered data point
+  const activePoint =
+    hoverIndex !== null && sanitizedData[hoverIndex]
+      ? sanitizedData[hoverIndex]
+      : sanitizedData[sanitizedData.length - 1]
+
+  const peakCpu = Math.max(...sanitizedData.map((d) => d.cpu), 0)
+  const avgCpu = Math.round(
+    sanitizedData.reduce((acc, d) => acc + d.cpu, 0) /
+      (sanitizedData.length || 1)
+  )
+
+  const peakRamGb = Math.max(...sanitizedData.map((d) => d.ramGb), 0)
+  const avgRamPercent = Math.round(
+    sanitizedData.reduce((acc, d) => acc + d.ramPercent, 0) /
+      (sanitizedData.length || 1)
+  )
+
+  const peakRx = Math.max(...sanitizedData.map((d) => d.rxMb), 0)
+  const peakTx = Math.max(...sanitizedData.map((d) => d.txMb), 0)
+
+  const peakDisk = Math.max(...sanitizedData.map((d) => d.diskPercent), 0)
+  const avgDisk = Math.round(
+    sanitizedData.reduce((acc, d) => acc + d.diskPercent, 0) /
+      (sanitizedData.length || 1)
+  )
+
+  // Safe Dynamic Maximums
+  const maxCpu = Math.max(100, peakCpu, 1)
+  const effectiveTotalMem = Math.max(totalCapacityGb, peakRamGb, 1)
+  const maxNet = Math.max(peakRx, peakTx, 50) * 1.15
+  const maxDisk = Math.max(100, peakDisk, 1)
+
+  // CPU Coordinates
+  const cpuCoords = getChartCoordinates(
+    sanitizedData.map((d) => d.cpu),
+    0,
+    maxCpu
+  )
+  const cpuLine = buildChartLine(cpuCoords)
+  const cpuArea = buildChartArea(cpuCoords)
+
+  // RAM Coordinates
+  const ramCoords = getChartCoordinates(
+    sanitizedData.map((d) => d.ramGb),
+    0,
+    effectiveTotalMem
+  )
+  const ramLine = buildChartLine(ramCoords)
+  const ramArea = buildChartArea(ramCoords)
+
+  // Network Coordinates
+  const rxCoords = getChartCoordinates(
+    sanitizedData.map((d) => d.rxMb),
+    0,
+    maxNet
+  )
+  const txCoords = getChartCoordinates(
+    sanitizedData.map((d) => d.txMb),
+    0,
+    maxNet
+  )
+  const rxLine = buildChartLine(rxCoords)
+  const rxArea = buildChartArea(rxCoords)
+  const txLine = buildChartLine(txCoords)
+
+  // Disk Coordinates (0 - 100%)
+  const diskCoords = getChartCoordinates(
+    sanitizedData.map((d) => d.diskPercent),
+    0,
+    maxDisk
+  )
+  const diskLine = buildChartLine(diskCoords)
+  const diskArea = buildChartArea(diskCoords)
+
+  return (
+    <div className="space-y-6">
+      {/* Controls & Time Range Selector */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">
+              Cluster CPU and memory
+            </h2>
+            <span className="tk-label bg-muted px-1.5 py-0.5 text-muted-foreground">
+              {nodes.length} Nodes Aggregated
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Metrics reported by the agents.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {(["15m", "1h", "6h", "24h"] as TimeRange[]).map((t) => (
+            <Button
+              key={t}
+              size="xs"
+              variant={range === t ? "default" : "ghost"}
+              onClick={() => handleRangeChange(t)}
+              className={cn(
+                "h-6 px-2.5 font-mono text-xs",
+                range === t
+                  ? "bg-muted font-semibold text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {t}
+            </Button>
+          ))}
+        </div>
+      </div>
+
+      {sanitizedData.length === 0 ? (
+        <div className="flex h-64 flex-col items-center justify-center gap-2 border border-border text-center">
+          <Activity className="size-5 text-muted-foreground" />
+          <p className="text-xs font-medium text-foreground">
+            {isMetricsPending
+              ? "Loading cluster metrics…"
+              : "No metric samples yet"}
+          </p>
+          <p className="max-w-xs text-xs text-muted-foreground">
+            Charts appear once the master has metrics for this
+            time window.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          {/* 1. CPU Utilization Trend */}
+          <div className="flex flex-col overflow-hidden border border-border bg-card tk-enter p-4 last:odd:lg:col-span-2">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-heading text-sm font-semibold text-foreground">
+                    Cluster CPU Utilization
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-2 font-mono">
+                  <span className="font-heading tabular-nums text-2xl font-bold tracking-tight text-foreground">
+                    {activePoint?.cpu ?? 0}%
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    Avg: {avgCpu}% • Peak: {peakCpu}%
+                  </span>
+                </div>
+              </div>
+              <span className="bg-muted px-2 py-0.5 font-mono text-xs font-semibold text-muted-foreground">
+                {range} Window
+              </span>
+            </div>
+
+            <TelemetryChart
+              data={sanitizedData}
+              hoverIndex={hoverIndex}
+              onHover={setHoverIndex}
+              crosshairClassName="opacity-80"
+              ticks={[0, 25, 50, 75, 100].map((val) => ({
+                position: val / 100,
+                label: `${val}%`,
+              }))}
+              series={[
+                {
+                  id: "cpu",
+                  coords: cpuCoords,
+                  line: cpuLine,
+                  area: cpuArea,
+                  color: "var(--color-foreground)",
+                  gradientId: "cpuGradient",
+                },
+              ]}
+            />
+
+            <div className="mt-3 flex items-center justify-between border-t border-border pt-2.5 font-mono text-xs text-muted-foreground">
+              <span>Snapshot at: {activePoint?.time}</span>
+              <span className="font-semibold text-foreground">
+                {activePoint?.cpu}% utilization
+              </span>
+            </div>
+          </div>
+
+          {/* 2. RAM Memory Allocation */}
+          <div className="flex flex-col overflow-hidden border border-border bg-card tk-enter p-4 last:odd:lg:col-span-2">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-heading text-sm font-semibold text-foreground">
+                    Cluster Memory Allocation
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-2 font-mono">
+                  <span className="font-heading tabular-nums text-2xl font-bold tracking-tight text-foreground">
+                    {activePoint?.ramGb ?? 0} GB
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    of {totalCapacityGb} GB ({activePoint?.ramPercent ?? 0}%)
+                  </span>
+                </div>
+              </div>
+              <span className="bg-emerald-500/10 px-2 py-0.5 font-mono text-xs font-semibold text-emerald-500">
+                Avg: {avgRamPercent}%
+              </span>
+            </div>
+
+            <TelemetryChart
+              data={sanitizedData}
+              hoverIndex={hoverIndex}
+              onHover={setHoverIndex}
+              crosshairClassName="opacity-80"
+              ticks={[0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
+                position: ratio,
+                label: `${Math.round(ratio * totalCapacityGb)}G`,
+              }))}
+              series={[
+                {
+                  id: "ram",
+                  coords: ramCoords,
+                  line: ramLine,
+                  area: ramArea,
+                  color: "var(--color-foreground)",
+                  gradientId: "ramGradient",
+                },
+              ]}
+            />
+
+            <div className="mt-3 flex items-center justify-between border-t border-border pt-2.5 font-mono text-xs text-muted-foreground">
+              <span>Peak: {peakRamGb} GB</span>
+              <span className="font-semibold text-emerald-500">
+                {Math.max(
+                  0,
+                  totalCapacityGb - (activePoint?.ramGb ?? 0)
+                ).toFixed(1)}{" "}
+                GB Available
+              </span>
+            </div>
+          </div>
+
+          {/* 3. Network Bandwidth (I/O Throughput) */}
+          <div className="flex flex-col overflow-hidden border border-border bg-card tk-enter p-4 last:odd:lg:col-span-2">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-heading text-sm font-semibold text-foreground">
+                    Network Throughput (I/O)
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-3 font-mono">
+                  <span className="flex items-center gap-1 text-sm font-bold text-sky-400">
+                    <ArrowDownRight className="size-3.5" />
+                    {activePoint?.rxMb ?? 0} MB/s
+                  </span>
+                  <span className="flex items-center gap-1 text-sm font-bold text-purple-400">
+                    <ArrowUpRight className="size-3.5" />
+                    {activePoint?.txMb ?? 0} MB/s
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 font-mono text-xs">
+                <span className="flex items-center gap-1 text-sky-400">
+                  <span className="size-2 bg-sky-400" /> RX
+                </span>
+                <span className="flex items-center gap-1 text-purple-400">
+                  <span className="size-2 bg-purple-400" /> TX
+                </span>
+              </div>
+            </div>
+
+            <TelemetryChart
+              data={sanitizedData}
+              hoverIndex={hoverIndex}
+              onHover={setHoverIndex}
+              crosshairColor="currentColor"
+              crosshairClassName="text-muted-foreground/60"
+              dotRadius={4}
+              dotStrokeWidth={1.5}
+              ticks={[0, 0.33, 0.66, 1].map((ratio) => ({
+                position: ratio,
+                label: `${Math.round(ratio * maxNet)}M`,
+              }))}
+              series={[
+                {
+                  id: "rx",
+                  coords: rxCoords,
+                  line: rxLine,
+                  area: rxArea,
+                  color: "var(--color-foreground)",
+                  gradientId: "rxGradient",
+                  gradientOpacity: 0.25,
+                },
+                {
+                  id: "tx",
+                  coords: txCoords,
+                  line: txLine,
+                  color: "var(--color-muted-foreground)",
+                },
+              ]}
+            />
+
+            {peakRx === 0 && peakTx === 0 && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                No network I/O recorded in this window — the cluster has been
+                idle, this isn&apos;t a broken chart.
+              </p>
+            )}
+
+            <div className="mt-3 flex items-center justify-between border-t border-border pt-2.5 font-mono text-xs text-muted-foreground">
+              <span>Peak RX: {peakRx} MB/s</span>
+              <span className="font-semibold text-purple-400">
+                Peak TX: {peakTx} MB/s
+              </span>
+            </div>
+          </div>
+
+          {/* 4. Cluster Storage */}
+          <div className="flex flex-col overflow-hidden border border-border bg-card tk-enter p-4 last:odd:lg:col-span-2">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-heading text-sm font-semibold text-foreground">
+                    Cluster Storage
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-2 font-mono">
+                  <span className="font-heading tabular-nums text-2xl font-bold tracking-tight text-foreground">
+                    {activePoint?.diskPercent ?? 0}%
+                  </span>
+                </div>
+              </div>
+              <span className="bg-amber-500/10 px-2 py-0.5 font-mono text-xs font-semibold text-amber-500">
+                Avg: {avgDisk}%
+              </span>
+            </div>
+
+            <TelemetryChart
+              data={sanitizedData}
+              hoverIndex={hoverIndex}
+              onHover={setHoverIndex}
+              crosshairClassName="opacity-80"
+              ticks={[0, 25, 50, 75, 100].map((val) => ({
+                position: val / 100,
+                label: `${val}%`,
+              }))}
+              series={[
+                {
+                  id: "disk",
+                  coords: diskCoords,
+                  line: diskLine,
+                  area: diskArea,
+                  color: "var(--color-muted-foreground)",
+                  gradientId: "diskGradient",
+                  gradientOpacity: 0.3,
+                },
+              ]}
+            />
+
+            <div className="mt-3 flex items-center justify-between border-t border-border pt-2.5 font-mono text-xs text-muted-foreground">
+              <span>Avg: {avgDisk}%</span>
+              <span className="font-semibold text-foreground">
+                Peak {peakDisk}%
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

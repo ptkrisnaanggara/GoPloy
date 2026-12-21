@@ -1,0 +1,2165 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ptkrisnaanggara/goploy/internal/events"
+	"github.com/ptkrisnaanggara/goploy/internal/security"
+	"github.com/ptkrisnaanggara/goploy/internal/store/db"
+	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
+	"gopkg.in/yaml.v3"
+)
+
+// stepTimestampFormat uses millisecond RFC3339 precision so rapid stage transitions keep distinct timestamps.
+const stepTimestampFormat = "2006-01-02T15:04:05.000Z07:00"
+
+func formatStepTime(t time.Time) string {
+	return t.UTC().Format(stepTimestampFormat)
+}
+
+func parseStepTime(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, s)
+}
+
+// DeploymentStepJSON models individual step execution telemetry (logs, timings, status)
+// stored in the deployments table JSON column.
+type DeploymentStepJSON struct {
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	StartedAt  string   `json:"startedAt,omitempty"`
+	FinishedAt string   `json:"finishedAt,omitempty"`
+	DurationMS int64    `json:"durationMs,omitempty"`
+	Logs       []string `json:"logs,omitempty"`
+}
+
+// DeploymentConfigSnapshot captures the runtime and health-check configuration active
+// when a deployment is created or promoted to live, enabling exact config restoration on rollback.
+type DeploymentConfigSnapshot struct {
+	Image                   string `json:"image,omitempty"`
+	CommitHash              string `json:"commitHash,omitempty"`
+	Branch                  string `json:"branch,omitempty"`
+	Ports                   string `json:"ports,omitempty"`
+	HealthCheckPath         string `json:"healthCheckPath,omitempty"`
+	HealthCheckPort         int64  `json:"healthCheckPort,omitempty"`
+	HealthCheckInterval     int64  `json:"healthCheckInterval,omitempty"`
+	HealthCheckTimeout      int64  `json:"healthCheckTimeout,omitempty"`
+	HealthCheckRetries      int64  `json:"healthCheckRetries,omitempty"`
+	HealthCheckInitialDelay int64  `json:"healthCheckInitialDelay,omitempty"`
+	// Env holds the service env vars exactly as stored (secrets stay encrypted). nil means the
+	// snapshot predates env capture, so a rollback leaves the current env untouched.
+	Env []SnapshotEnvVar `json:"env,omitempty"`
+}
+
+// SnapshotEnvVar is one stored env var inside a DeploymentConfigSnapshot.
+type SnapshotEnvVar struct {
+	Key      string `json:"key"`
+	Value    string `json:"value"`
+	IsSecret int64  `json:"isSecret,omitempty"`
+}
+
+func (o *Orchestrator) marshalDeploymentConfigSnapshot(ctx context.Context, srv db.Service) string {
+	snap := DeploymentConfigSnapshot{
+		Image:                   srv.Image,
+		CommitHash:              srv.CommitHash,
+		Branch:                  srv.Branch,
+		Ports:                   srv.Ports,
+		HealthCheckPath:         srv.HealthCheckPath,
+		HealthCheckPort:         srv.HealthCheckPort,
+		HealthCheckInterval:     srv.HealthCheckInterval,
+		HealthCheckTimeout:      srv.HealthCheckTimeout,
+		HealthCheckRetries:      srv.HealthCheckRetries,
+		HealthCheckInitialDelay: srv.HealthCheckInitialDelay,
+	}
+	if envDB, err := o.queries.ListServiceEnvVars(ctx, srv.ID); err == nil {
+		snap.Env = make([]SnapshotEnvVar, 0, len(envDB))
+		for _, ev := range envDB {
+			snap.Env = append(snap.Env, SnapshotEnvVar{Key: ev.Key, Value: ev.Value, IsSecret: ev.IsSecret})
+		}
+	}
+	b, _ := json.Marshal(snap)
+	return string(b)
+}
+
+// ServiceVolume represents a persistent Docker volume or host bind mount attached to a service container.
+type ServiceVolume struct {
+	Type     string `json:"type"`               // "volume" (default) or "bind"
+	Source   string `json:"source"`             // named volume identifier or absolute host path
+	Target   string `json:"target"`             // absolute container mount path
+	ReadOnly bool   `json:"readOnly,omitempty"` // mount read-only when true
+}
+
+var volumeNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+// ValidateAndNormalizeVolumes validates volume mount entries and normalizes defaults.
+func ValidateAndNormalizeVolumes(volumes []ServiceVolume) ([]ServiceVolume, error) {
+	if len(volumes) == 0 {
+		return []ServiceVolume{}, nil
+	}
+	normalized := make([]ServiceVolume, 0, len(volumes))
+	seenTargets := make(map[string]bool, len(volumes))
+	for i, v := range volumes {
+		vType := strings.ToLower(strings.TrimSpace(v.Type))
+		if vType == "" {
+			vType = "volume"
+		}
+		if vType != "volume" && vType != "bind" {
+			return nil, fmt.Errorf("volumes[%d]: invalid type %q (must be 'volume' or 'bind')", i, v.Type)
+		}
+
+		source := strings.TrimSpace(v.Source)
+		target := strings.TrimSpace(v.Target)
+		if source == "" {
+			return nil, fmt.Errorf("volumes[%d]: source is required", i)
+		}
+		if target == "" || !strings.HasPrefix(target, "/") || strings.Contains(target, "..") || strings.ContainsAny(target, ":\x00\n\r") {
+			return nil, fmt.Errorf("volumes[%d]: target must be an absolute path without '..'", i)
+		}
+
+		if vType == "volume" {
+			if !volumeNameRegex.MatchString(source) {
+				return nil, fmt.Errorf("volumes[%d]: invalid volume source %q (must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$)", i, source)
+			}
+		} else {
+			if !strings.HasPrefix(source, "/") || strings.Contains(source, "..") || strings.ContainsAny(source, ":\x00\n\r") {
+				return nil, fmt.Errorf("volumes[%d]: bind source must be an absolute path without '..'", i)
+			}
+		}
+
+		cleanTarget := filepath.Clean(target)
+		if seenTargets[cleanTarget] {
+			return nil, fmt.Errorf("volumes[%d]: duplicate mount target %q", i, cleanTarget)
+		}
+		seenTargets[cleanTarget] = true
+
+		normalized = append(normalized, ServiceVolume{
+			Type:     vType,
+			Source:   source,
+			Target:   target,
+			ReadOnly: v.ReadOnly,
+		})
+	}
+	return normalized, nil
+}
+
+// ServicePortMapping defines an explicit TCP or UDP host-to-container port binding.
+type ServicePortMapping struct {
+	HostPort      int32  `json:"hostPort"`
+	ContainerPort int32  `json:"containerPort"`
+	Protocol      string `json:"protocol"`         // "tcp" (default) or "udp"
+	HostIP        string `json:"hostIp,omitempty"` // default "0.0.0.0"
+}
+
+// ValidateAndNormalizePortMappings validates TCP/UDP port mappings, fills defaults, and rejects duplicates.
+func ValidateAndNormalizePortMappings(mappings []ServicePortMapping) ([]ServicePortMapping, error) {
+	if len(mappings) == 0 {
+		return []ServicePortMapping{}, nil
+	}
+	normalized := make([]ServicePortMapping, 0, len(mappings))
+	seen := make(map[string]bool, len(mappings))
+	for i, m := range mappings {
+		if m.HostPort < 1 || m.HostPort > 65535 {
+			return nil, fmt.Errorf("portMappings[%d]: hostPort must be between 1 and 65535", i)
+		}
+		if m.ContainerPort < 1 || m.ContainerPort > 65535 {
+			return nil, fmt.Errorf("portMappings[%d]: containerPort must be between 1 and 65535", i)
+		}
+		proto := strings.ToLower(strings.TrimSpace(m.Protocol))
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" && proto != "udp" {
+			return nil, fmt.Errorf("portMappings[%d]: invalid protocol %q (must be 'tcp' or 'udp')", i, m.Protocol)
+		}
+		hostIP := strings.TrimSpace(m.HostIP)
+		if hostIP == "" {
+			hostIP = "0.0.0.0"
+		} else if net.ParseIP(hostIP) == nil {
+			return nil, fmt.Errorf("portMappings[%d]: invalid hostIp %q", i, m.HostIP)
+		}
+
+		key := fmt.Sprintf("%s:%d/%s", hostIP, m.HostPort, proto)
+		if seen[key] {
+			return nil, fmt.Errorf("portMappings[%d]: duplicate host binding %s", i, key)
+		}
+		seen[key] = true
+
+		normalized = append(normalized, ServicePortMapping{
+			HostPort:      m.HostPort,
+			ContainerPort: m.ContainerPort,
+			Protocol:      proto,
+			HostIP:        hostIP,
+		})
+	}
+	return normalized, nil
+}
+
+// ValidateComposeFile verifies that a non-empty composeFile is valid YAML containing a non-empty services block.
+func ValidateComposeFile(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return fmt.Errorf("invalid composeFile YAML: %w", err)
+	}
+	servicesRaw, ok := doc["services"]
+	if !ok || servicesRaw == nil {
+		return fmt.Errorf("invalid composeFile: must define a top-level 'services' block")
+	}
+	servicesMap, ok := servicesRaw.(map[string]any)
+	if !ok || len(servicesMap) == 0 {
+		return fmt.Errorf("invalid composeFile: 'services' must be a non-empty mapping")
+	}
+	return nil
+}
+
+// NormalizeWatchPaths trims whitespace and drops empty path entries.
+func NormalizeWatchPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		clean := strings.TrimSpace(p)
+		if clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+// ValidateTriggerType validates and normalizes a service auto-deploy trigger type ("push" or "tag").
+func ValidateTriggerType(raw string) (string, error) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	if t == "" {
+		return "push", nil
+	}
+	if t != "push" && t != "tag" {
+		return "", fmt.Errorf("invalid triggerType %q: must be 'push' or 'tag'", raw)
+	}
+	return t, nil
+}
+
+// CreateServiceParams specifies parameters for registering a new application or database service.
+type CreateServiceParams struct {
+	ProjectID        string
+	NodeID           string
+	Name             string
+	Slug             string
+	Type             string
+	Repository       string
+	Branch           string
+	Dockerfile       string
+	ComposeFile      string
+	Image            string
+	Ports            []int32
+	PortMappings     []ServicePortMapping
+	Volumes          []ServiceVolume
+	WatchPaths       []string
+	TriggerType      string
+	TagPattern       string
+	Replicas         int64
+	Domains          []string
+	EnvironmentVars  map[string]string
+	PublishToHost    *bool
+	DatabaseType     string
+	DatabaseVersion  string
+	ConnectionString string
+	RegistryID       string
+	AutoDeploy       bool
+	CPULimit         *float64
+	MemoryLimitMB    *int64
+}
+
+// UpdateServiceParams contains optional field pointers for modifying service settings,
+// resource limits, autoscaling thresholds, or health probe configs.
+type UpdateServiceParams struct {
+	Name                    *string
+	Repository              *string
+	Branch                  *string
+	CommitHash              *string
+	Dockerfile              *string
+	BuildCommand            *string
+	ComposeFile             *string
+	Image                   *string
+	Replicas                *int64
+	PublishToHost           *bool
+	Volumes                 *[]ServiceVolume
+	PortMappings            *[]ServicePortMapping
+	WatchPaths              *[]string
+	TriggerType             *string
+	TagPattern              *string
+	CPULimit                *float64
+	MemoryLimitMB           *int64
+	SwapLimitMB             *int64
+	AutoRollbackEnabled     *bool
+	AutoScalingEnabled      *bool
+	AutoScalingMetric       *string
+	TargetMemoryPercent     *float64
+	ScaleDownCPUPercent     *float64
+	CooldownSeconds         *int64
+	MinReplicas             *int64
+	MaxReplicas             *int64
+	TargetCPUPercent        *float64
+	MaintenanceMode         *bool
+	HealthCheckPath         *string
+	HealthCheckPort         *int32
+	HealthCheckInterval     *int32
+	HealthCheckTimeout      *int32
+	HealthCheckRetries      *int32
+	HealthCheckInitialDelay *int32
+	RegistryID              *string
+}
+
+// fallbackVal returns the dereferenced pointer value if non-nil and non-zero, or fallback.
+func fallbackVal[T comparable](ptr *T, fallback T) T {
+	var zero T
+	if ptr != nil && *ptr != zero {
+		return *ptr
+	}
+	return fallback
+}
+
+// UpdateService updates service configuration attributes and metadata in database.
+func (o *Orchestrator) UpdateService(ctx context.Context, id string, p UpdateServiceParams) (*db.Service, error) {
+	srv, err := o.queries.GetServiceByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("service not found: %w", err)
+	}
+
+	publishToHost := srv.PublishToHost
+	if p.PublishToHost != nil {
+		if *p.PublishToHost {
+			publishToHost = 1
+		} else {
+			publishToHost = 0
+		}
+	}
+
+	var existingSwap int64
+	_ = o.db.QueryRowContext(ctx, "SELECT swap_limit_mb FROM services WHERE id = ?", id).Scan(&existingSwap)
+
+	swapLimit := existingSwap
+	if p.SwapLimitMB != nil {
+		swapLimit = *p.SwapLimitMB
+	}
+
+	cpuLimit := srv.CpuLimit
+	if p.CPULimit != nil {
+		cpuLimit = *p.CPULimit
+	}
+	memLimit := srv.MemoryLimitMb
+	if p.MemoryLimitMB != nil {
+		memLimit = *p.MemoryLimitMB
+	}
+
+	dockerfile := fallbackVal(p.Dockerfile, srv.Dockerfile)
+	if p.Dockerfile != nil && NormalizeServiceType(srv.Type, srv.Image, srv.Repository, srv.ComposeFile) == "compose" {
+		dockerfile = *p.Dockerfile
+	}
+
+	_, err = o.db.ExecContext(ctx, `
+		UPDATE services SET
+			name = ?,
+			repository = ?,
+			branch = ?,
+			commit_hash = ?,
+			dockerfile = ?,
+			build_command = ?,
+			image = ?,
+			replicas = ?,
+			publish_to_host = ?,
+			cpu_limit = ?,
+			memory_limit_mb = ?,
+			swap_limit_mb = ?,
+			updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?`,
+		fallbackVal(p.Name, srv.Name),
+		fallbackVal(p.Repository, srv.Repository),
+		fallbackVal(p.Branch, srv.Branch),
+		fallbackVal(p.CommitHash, srv.CommitHash),
+		dockerfile,
+		fallbackVal(p.BuildCommand, srv.BuildCommand),
+		fallbackVal(p.Image, srv.Image),
+		fallbackVal(p.Replicas, srv.Replicas),
+		publishToHost,
+		cpuLimit,
+		memLimit,
+		swapLimit,
+		id,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to update service: %w", err)
+	}
+
+	if p.AutoRollbackEnabled != nil {
+		arVal := int64(0)
+		if *p.AutoRollbackEnabled {
+			arVal = 1
+		}
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET auto_rollback_enabled = ? WHERE id = ?", arVal, id)
+	}
+	if p.AutoScalingEnabled != nil {
+		asVal := int64(0)
+		if *p.AutoScalingEnabled {
+			asVal = 1
+		}
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET auto_scaling_enabled = ? WHERE id = ?", asVal, id)
+	}
+	if p.AutoScalingMetric != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET auto_scaling_metric = ? WHERE id = ?", *p.AutoScalingMetric, id)
+	}
+	if p.TargetMemoryPercent != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET target_memory_percent = ? WHERE id = ?", *p.TargetMemoryPercent, id)
+	}
+	if p.ScaleDownCPUPercent != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET scale_down_cpu_percent = ? WHERE id = ?", *p.ScaleDownCPUPercent, id)
+	}
+	if p.CooldownSeconds != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET cooldown_seconds = ? WHERE id = ?", *p.CooldownSeconds, id)
+	}
+	if p.MinReplicas != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET min_replicas = ? WHERE id = ?", *p.MinReplicas, id)
+	}
+	if p.MaxReplicas != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET max_replicas = ? WHERE id = ?", *p.MaxReplicas, id)
+	}
+	if p.TargetCPUPercent != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET target_cpu_percent = ? WHERE id = ?", *p.TargetCPUPercent, id)
+	}
+	if p.MaintenanceMode != nil {
+		mVal := int64(0)
+		if *p.MaintenanceMode {
+			mVal = 1
+		}
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET maintenance_mode = ? WHERE id = ?", mVal, id)
+	}
+	if p.HealthCheckPath != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_path = ? WHERE id = ?", *p.HealthCheckPath, id)
+	}
+	if p.HealthCheckPort != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_port = ? WHERE id = ?", *p.HealthCheckPort, id)
+	}
+	if p.HealthCheckInterval != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_interval = ? WHERE id = ?", *p.HealthCheckInterval, id)
+	}
+	if p.HealthCheckTimeout != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_timeout = ? WHERE id = ?", *p.HealthCheckTimeout, id)
+	}
+	if p.HealthCheckRetries != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_retries = ? WHERE id = ?", *p.HealthCheckRetries, id)
+	}
+	if p.HealthCheckInitialDelay != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET health_check_initial_delay = ? WHERE id = ?", *p.HealthCheckInitialDelay, id)
+	}
+	if p.RegistryID != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET registry_id = ? WHERE id = ?", *p.RegistryID, id)
+	}
+	if p.Volumes != nil {
+		vols := *p.Volumes
+		if vols == nil {
+			vols = []ServiceVolume{}
+		}
+		if b, err := json.Marshal(vols); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET volumes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", string(b), id)
+		}
+	}
+	if p.PortMappings != nil {
+		pms := *p.PortMappings
+		if pms == nil {
+			pms = []ServicePortMapping{}
+		}
+		if b, err := json.Marshal(pms); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET port_mappings = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", string(b), id)
+		}
+	}
+	if p.ComposeFile != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET compose_file = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", *p.ComposeFile, id)
+	}
+	if p.WatchPaths != nil {
+		wp := NormalizeWatchPaths(*p.WatchPaths)
+		if b, err := json.Marshal(wp); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET watch_paths = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", string(b), id)
+		}
+	}
+	if p.TriggerType != nil {
+		if tt, err := ValidateTriggerType(*p.TriggerType); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET trigger_type = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", tt, id)
+		}
+	}
+	if p.TagPattern != nil {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET tag_pattern = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", strings.TrimSpace(*p.TagPattern), id)
+	}
+
+	updated, err := o.queries.GetServiceByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+const defaultDockerfile = "Dockerfile"
+
+// EffectiveDockerfile returns the dockerfile field as the agent should read it. For a compose
+// service the field is the compose file path and empty means auto-detect, so the "Dockerfile"
+// default that compose services were created with is treated as unset.
+func EffectiveDockerfile(s db.Service) string {
+	if s.Dockerfile == defaultDockerfile && NormalizeServiceType(s.Type, s.Image, s.Repository, s.ComposeFile) == "compose" {
+		return ""
+	}
+	return s.Dockerfile
+}
+
+// NormalizeServiceType normalizes generic service types ("", "app", "docker", "dockerfile")
+// based on deployment source so image-only workloads report "image" and compose stacks report "compose".
+func NormalizeServiceType(rawType, image, repository, composeFile string) string {
+	t := strings.ToLower(strings.TrimSpace(rawType))
+	if t == "docker-compose" {
+		// The console's name for a compose service; the server calls it "compose".
+		return "compose"
+	}
+	if t == "database" {
+		return "database"
+	}
+	hasCompose := strings.TrimSpace(composeFile) != ""
+	hasImage := strings.TrimSpace(image) != ""
+	hasRepo := strings.TrimSpace(repository) != ""
+	if t == "" || t == "app" || t == "docker" || t == "dockerfile" {
+		if hasCompose {
+			return "compose"
+		}
+		if hasImage && !hasRepo {
+			return "image"
+		}
+		if t == "" {
+			return "app"
+		}
+		return t
+	}
+	return t
+}
+
+// CreateService creates a new service, associates domains and environment variables.
+func (o *Orchestrator) CreateService(ctx context.Context, p CreateServiceParams) (*db.Service, error) {
+	if p.ProjectID == "" {
+		p.ProjectID = "default"
+	}
+
+	// Ensure the project exists to avoid foreign key errors
+	if _, err := o.queries.GetProjectByID(ctx, p.ProjectID); err != nil {
+		_, _ = o.queries.CreateProject(ctx, db.CreateProjectParams{
+			ID:          p.ProjectID,
+			Name:        "Project " + p.ProjectID,
+			Slug:        "proj-" + p.ProjectID,
+			Description: "Auto-created project",
+			Environment: "production",
+			Status:      "healthy",
+			Tags:        "[]",
+		})
+	}
+
+	// Ensure NodeID is populated if empty
+	if p.NodeID == "" {
+		if nodes, err := o.queries.ListNodes(ctx); err == nil && len(nodes) > 0 {
+			p.NodeID = nodes[0].ID
+		} else {
+			p.NodeID = "node-control"
+		}
+	}
+
+	// A node that is not registered is an error, except the implicit control node of a fresh install.
+	if _, err := o.queries.GetNodeByID(ctx, p.NodeID); err != nil {
+		if p.NodeID != "node-control" {
+			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, p.NodeID)
+		}
+		_, _ = o.queries.CreateNode(ctx, db.CreateNodeParams{
+			ID:        p.NodeID,
+			Name:      p.NodeID,
+			Role:      "leader",
+			IpAddress: "127.0.0.1",
+			Status:    "ready",
+		})
+	}
+
+	serviceID := "srv-" + randomHex(8)
+	if p.Slug == "" {
+		p.Slug = strings.ToLower(p.Name)
+		p.Slug = strings.ReplaceAll(p.Slug, " ", "-")
+		if p.Slug == "" {
+			p.Slug = "srv-" + randomHex(4)
+		}
+	}
+	p.Type = NormalizeServiceType(p.Type, p.Image, p.Repository, p.ComposeFile)
+	if p.Branch == "" {
+		p.Branch = "main"
+	}
+	if p.Dockerfile == "" && p.Type != "compose" {
+		p.Dockerfile = defaultDockerfile
+	}
+
+	// 1-Click Database Provisioning Defaults
+	if p.Type == "database" {
+		if p.DatabaseVersion == "" {
+			p.DatabaseVersion = "latest"
+		}
+		if p.EnvironmentVars == nil {
+			p.EnvironmentVars = make(map[string]string)
+		}
+
+		nodeIP := "127.0.0.1"
+		if node, err := o.queries.GetNodeByID(ctx, p.NodeID); err == nil {
+			if node.PublicIp != "" {
+				nodeIP = node.PublicIp
+			} else if node.IpAddress != "" {
+				nodeIP = node.IpAddress
+			}
+		}
+
+		cleanDBName := strings.ReplaceAll(p.Slug, "-", "_")
+		if cleanDBName == "" {
+			cleanDBName = "goploy_db"
+		}
+		defaultPass := randomHex(10)
+
+		switch strings.ToLower(p.DatabaseType) {
+		case "postgresql", "postgres":
+			p.DatabaseType = "postgresql"
+			if p.Image == "" {
+				p.Image = "postgres:" + p.DatabaseVersion
+			}
+			if len(p.Ports) == 0 {
+				p.Ports = []int32{5432}
+			}
+			if _, ok := p.EnvironmentVars["POSTGRES_DB"]; !ok {
+				p.EnvironmentVars["POSTGRES_DB"] = cleanDBName
+			}
+			if _, ok := p.EnvironmentVars["POSTGRES_USER"]; !ok {
+				p.EnvironmentVars["POSTGRES_USER"] = "goploy"
+			}
+			if _, ok := p.EnvironmentVars["POSTGRES_PASSWORD"]; !ok {
+				p.EnvironmentVars["POSTGRES_PASSWORD"] = defaultPass
+			}
+			if p.ConnectionString == "" {
+				p.ConnectionString = fmt.Sprintf("postgresql://%s:%s@%s:%d/%s",
+					p.EnvironmentVars["POSTGRES_USER"],
+					p.EnvironmentVars["POSTGRES_PASSWORD"],
+					nodeIP, p.Ports[0],
+					p.EnvironmentVars["POSTGRES_DB"],
+				)
+			}
+
+		case "mysql":
+			p.DatabaseType = "mysql"
+			if p.Image == "" {
+				p.Image = "mysql:" + p.DatabaseVersion
+			}
+			if len(p.Ports) == 0 {
+				p.Ports = []int32{3306}
+			}
+			if _, ok := p.EnvironmentVars["MYSQL_DATABASE"]; !ok {
+				p.EnvironmentVars["MYSQL_DATABASE"] = cleanDBName
+			}
+			if _, ok := p.EnvironmentVars["MYSQL_USER"]; !ok {
+				p.EnvironmentVars["MYSQL_USER"] = "goploy"
+			}
+			if _, ok := p.EnvironmentVars["MYSQL_PASSWORD"]; !ok {
+				p.EnvironmentVars["MYSQL_PASSWORD"] = defaultPass
+			}
+			if _, ok := p.EnvironmentVars["MYSQL_ROOT_PASSWORD"]; !ok {
+				p.EnvironmentVars["MYSQL_ROOT_PASSWORD"] = defaultPass
+			}
+			if p.ConnectionString == "" {
+				p.ConnectionString = fmt.Sprintf("mysql://%s:%s@tcp(%s:%d)/%s",
+					p.EnvironmentVars["MYSQL_USER"],
+					p.EnvironmentVars["MYSQL_PASSWORD"],
+					nodeIP, p.Ports[0],
+					p.EnvironmentVars["MYSQL_DATABASE"],
+				)
+			}
+
+		case "redis":
+			p.DatabaseType = "redis"
+			if p.Image == "" {
+				p.Image = "redis:" + p.DatabaseVersion
+			}
+			if len(p.Ports) == 0 {
+				p.Ports = []int32{6379}
+			}
+			if pass, ok := p.EnvironmentVars["REDIS_PASSWORD"]; !ok || strings.TrimSpace(pass) == "" {
+				p.EnvironmentVars["REDIS_PASSWORD"] = randomHex(16)
+			}
+			if p.ConnectionString == "" {
+				p.ConnectionString = fmt.Sprintf("redis://:%s@%s:%d", p.EnvironmentVars["REDIS_PASSWORD"], nodeIP, p.Ports[0])
+			}
+
+		case "mongodb", "mongo":
+			p.DatabaseType = "mongodb"
+			if p.Image == "" {
+				p.Image = "mongo:" + p.DatabaseVersion
+			}
+			if len(p.Ports) == 0 {
+				p.Ports = []int32{27017}
+			}
+			if _, ok := p.EnvironmentVars["MONGO_INITDB_ROOT_USERNAME"]; !ok {
+				p.EnvironmentVars["MONGO_INITDB_ROOT_USERNAME"] = "goploy"
+			}
+			if _, ok := p.EnvironmentVars["MONGO_INITDB_ROOT_PASSWORD"]; !ok {
+				p.EnvironmentVars["MONGO_INITDB_ROOT_PASSWORD"] = defaultPass
+			}
+			if _, ok := p.EnvironmentVars["MONGO_INITDB_DATABASE"]; !ok {
+				p.EnvironmentVars["MONGO_INITDB_DATABASE"] = cleanDBName
+			}
+			if p.ConnectionString == "" {
+				p.ConnectionString = fmt.Sprintf("mongodb://%s:%s@%s:%d/%s?authSource=admin",
+					p.EnvironmentVars["MONGO_INITDB_ROOT_USERNAME"],
+					p.EnvironmentVars["MONGO_INITDB_ROOT_PASSWORD"],
+					nodeIP, p.Ports[0],
+					p.EnvironmentVars["MONGO_INITDB_DATABASE"],
+				)
+			}
+		}
+	}
+
+	portsJSON, _ := json.Marshal(p.Ports)
+
+	publishToHostVal := int64(1)
+	if p.PublishToHost != nil {
+		if !*p.PublishToHost {
+			publishToHostVal = 0
+		}
+	} else if p.Type == "database" || len(p.Domains) > 0 {
+		publishToHostVal = 0
+	}
+
+	cpuLimit := 1.0
+	if p.CPULimit != nil {
+		cpuLimit = *p.CPULimit
+	}
+	memLimit := int64(512)
+	if p.MemoryLimitMB != nil {
+		memLimit = *p.MemoryLimitMB
+	}
+
+	replicas := p.Replicas
+	if replicas <= 0 {
+		replicas = 1
+	}
+
+	srv, err := o.queries.CreateService(ctx, db.CreateServiceParams{
+		ID:               serviceID,
+		ProjectID:        p.ProjectID,
+		NodeID:           p.NodeID,
+		Name:             p.Name,
+		Slug:             p.Slug,
+		Type:             p.Type,
+		Status:           "stopped",
+		Repository:       p.Repository,
+		Branch:           p.Branch,
+		Dockerfile:       p.Dockerfile,
+		Image:            p.Image,
+		Ports:            string(portsJSON),
+		Replicas:         replicas,
+		CpuLimit:         cpuLimit,
+		MemoryLimitMb:    memLimit,
+		CommitHash:       "",
+		BuildCommand:     "",
+		ComposeFile:      p.ComposeFile,
+		DatabaseType:     p.DatabaseType,
+		DatabaseVersion:  p.DatabaseVersion,
+		ConnectionString: p.ConnectionString,
+		PublishToHost:    publishToHostVal,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create service: %w", err)
+	}
+
+	// Insert domains (skip for databases)
+	if p.Type != "database" {
+		for _, domain := range p.Domains {
+			// A Compose stack has no container named after the service: the route needs the
+			// compose service that answers. The API already refused a stack where it is ambiguous.
+			target, _ := ResolveDomainTarget(db.Service{ComposeFile: p.ComposeFile}, "")
+			_, _ = o.queries.CreateServiceDomain(ctx, db.CreateServiceDomainParams{
+				TargetService:   target,
+				ID:              "dom-" + randomHex(8),
+				ServiceID:       serviceID,
+				Domain:          domain,
+				Ssl:             1,
+				IsPrimary:       1,
+				Port:            80,
+				Path:            "/",
+				CertificateType: "letsencrypt",
+			})
+		}
+	}
+
+	// Insert env vars (encrypt password/secret credentials at rest)
+	for k, v := range p.EnvironmentVars {
+		upper := strings.ToUpper(k)
+		isSecret := int64(0)
+		valToStore := v
+		if strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "SECRET") {
+			isSecret = 1
+			if enc, encErr := security.Encrypt(v); encErr == nil {
+				valToStore = enc
+			}
+		}
+		_, _ = o.queries.CreateServiceEnvVar(ctx, db.CreateServiceEnvVarParams{
+			ID:        "env-" + randomHex(8),
+			ServiceID: serviceID,
+			Key:       k,
+			Value:     valToStore,
+			IsSecret:  isSecret,
+		})
+	}
+
+	if p.RegistryID != "" {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET registry_id = ? WHERE id = ?", p.RegistryID, serviceID)
+		srv.RegistryID = p.RegistryID
+	}
+	if len(p.Volumes) > 0 {
+		if b, err := json.Marshal(p.Volumes); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET volumes = ? WHERE id = ?", string(b), serviceID)
+			srv.Volumes = string(b)
+		}
+	}
+	if len(p.PortMappings) > 0 {
+		if b, err := json.Marshal(p.PortMappings); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET port_mappings = ? WHERE id = ?", string(b), serviceID)
+			srv.PortMappings = string(b)
+		}
+	}
+	watchPaths := NormalizeWatchPaths(p.WatchPaths)
+	if len(watchPaths) > 0 {
+		if b, err := json.Marshal(watchPaths); err == nil {
+			_, _ = o.db.ExecContext(ctx, "UPDATE services SET watch_paths = ? WHERE id = ?", string(b), serviceID)
+			srv.WatchPaths = string(b)
+		}
+	}
+	triggerType, ttErr := ValidateTriggerType(p.TriggerType)
+	if ttErr != nil {
+		triggerType = "push"
+	}
+	tagPattern := strings.TrimSpace(p.TagPattern)
+	if triggerType != "push" || tagPattern != "" {
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET trigger_type = ?, tag_pattern = ? WHERE id = ?", triggerType, tagPattern, serviceID)
+		srv.TriggerType = triggerType
+		srv.TagPattern = tagPattern
+	}
+
+	_, _ = o.RecordAudit(ctx, AuditLogInput{
+		Action:     "create_service",
+		TargetType: "service",
+		TargetID:   srv.ID,
+		TargetName: srv.Name,
+		Metadata: map[string]interface{}{
+			"projectId": srv.ProjectID,
+			"nodeId":    srv.NodeID,
+			"type":      srv.Type,
+			"image":     srv.Image,
+		},
+	})
+
+	// Automatically trigger initial deployment if explicitly requested and repository, image, or composeFile is configured
+	if p.AutoDeploy && (srv.Repository != "" || srv.Image != "" || srv.ComposeFile != "") {
+		if _, err := o.TriggerDeploy(ctx, srv.ID); err == nil {
+			srv.Status = "queued"
+		}
+	}
+
+	return &srv, nil
+}
+
+// ServiceRouteSyncPayload is sent to a node agent via ContainerAction ("sync-routes:<json>")
+// to update Traefik dynamic routing in place without restarting containers or redeploying.
+type ServiceRouteSyncPayload struct {
+	ServiceName     string   `json:"serviceName"`
+	Domains         []string `json:"domains"`
+	TargetPort      int      `json:"targetPort"`
+	EnableTLS       bool     `json:"enableTls"`
+	MaintenanceMode bool     `json:"maintenanceMode,omitempty"`
+	HealthCheckPath string   `json:"healthCheckPath,omitempty"`
+	// Routes is set for Compose services and replaces Domains/TargetPort on the agent.
+	Routes []ComposeRoute `json:"routes,omitempty"`
+	// PathRoutes are domains restricted to a path prefix; they are not in Domains.
+	PathRoutes []PathRoute `json:"pathRoutes,omitempty"`
+}
+
+// SyncServiceRoutes pushes the service's current domains and maintenance state directly to the
+// node's Traefik dynamic config without creating a deployment or restarting running containers.
+func (o *Orchestrator) SyncServiceRoutes(ctx context.Context, serviceID string) error {
+	srv, err := o.queries.GetServiceByID(ctx, serviceID)
+	if err != nil {
+		return fmt.Errorf("service not found: %w", err)
+	}
+	if srv.Type == "database" {
+		return nil
+	}
+
+	domainsDB, _ := o.queries.ListServiceDomains(ctx, srv.ID)
+	domainList := make([]string, 0, len(domainsDB)+1)
+	enableTLS := false
+	targetPort := 0
+
+	compose := strings.TrimSpace(srv.ComposeFile) != ""
+	var pathRoutes []PathRoute
+	for _, d := range domainsDB {
+		trimmed := strings.TrimSpace(d.Domain)
+		if trimmed == "" {
+			continue
+		}
+		pr, isPath := pathRouteOf(d, compose)
+		if isPath {
+			pathRoutes = append(pathRoutes, pr)
+			enableTLS = enableTLS || pr.EnableTLS
+		} else {
+			domainList = append(domainList, trimmed)
+		}
+		if d.IsPrimary != 0 && d.Port > 0 {
+			targetPort = int(d.Port)
+		} else if targetPort == 0 && d.Port > 0 {
+			targetPort = int(d.Port)
+		}
+		if isPath {
+			continue
+		}
+		if d.Ssl != 0 && !strings.HasSuffix(trimmed, ".sslip.io") && !strings.HasSuffix(trimmed, ".nip.io") {
+			enableTLS = true
+		}
+	}
+
+	// Include canonical sslip.io domain for non-database services
+	node, errNode := o.queries.GetNodeByID(ctx, srv.NodeID)
+	nodeIP := "127.0.0.1"
+	if errNode == nil {
+		if node.PublicIp != "" {
+			nodeIP = node.PublicIp
+		} else if node.IpAddress != "" {
+			nodeIP = node.IpAddress
+		}
+	}
+	cleanIP := strings.Split(nodeIP, ":")[0]
+	canonicalDomain := fmt.Sprintf("%s-%s.sslip.io", srv.Slug, strings.ReplaceAll(cleanIP, ".", "-"))
+	hasCanonical := false
+	for _, d := range domainList {
+		if d == canonicalDomain {
+			hasCanonical = true
+			break
+		}
+	}
+	if !hasCanonical {
+		domainList = append(domainList, canonicalDomain)
+	}
+
+	if targetPort <= 0 {
+		var ports []int32
+		_ = json.Unmarshal([]byte(srv.Ports), &ports)
+		if len(ports) > 0 && ports[0] > 0 {
+			targetPort = int(ports[0])
+		} else {
+			targetPort = 80
+		}
+	}
+
+	payload := ServiceRouteSyncPayload{
+		ServiceName:     srv.Slug,
+		Domains:         domainList,
+		PathRoutes:      pathRoutes,
+		TargetPort:      targetPort,
+		EnableTLS:       enableTLS,
+		MaintenanceMode: srv.MaintenanceMode != 0,
+		HealthCheckPath: srv.HealthCheckPath,
+	}
+	routes, err := BuildComposeRoutes(srv, domainsDB, []string{canonicalDomain})
+	if err != nil {
+		return err
+	}
+	if routes != nil {
+		payload.Routes = routes
+		payload.HealthCheckPath = ""
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	return o.DispatchContainerAction(ctx, srv.NodeID, "goploy-app-"+srv.Slug, "sync-routes:"+string(payloadBytes))
+}
+
+// RecordSkippedDeployment persists a skipped deployment record when a webhook push does not match watch paths.
+func (o *Orchestrator) RecordSkippedDeployment(ctx context.Context, serviceID, branch, commitHash, commitMsg, author, reason string) (*db.Deployment, error) {
+	now := time.Now().UTC()
+	nowStr := formatStepTime(now)
+	depID := "dep-" + randomHex(8)
+	if strings.TrimSpace(commitMsg) == "" {
+		commitMsg = "Webhook push skipped"
+	}
+	if strings.TrimSpace(author) == "" {
+		author = "github-webhook"
+	}
+	steps := []DeploymentStepJSON{
+		{
+			Name:       "Skipped",
+			Status:     "skipped",
+			StartedAt:  nowStr,
+			FinishedAt: nowStr,
+			DurationMS: 0,
+			Logs:       []string{reason},
+		},
+	}
+	stepsJSON, _ := json.Marshal(steps)
+	logLine := fmt.Sprintf("[%s] %s\n", now.Format("15:04:05"), reason)
+
+	dep, err := o.queries.CreateDeployment(ctx, db.CreateDeploymentParams{
+		ID:            depID,
+		ServiceID:     serviceID,
+		CommitHash:    commitHash,
+		CommitMessage: commitMsg,
+		Branch:        branch,
+		Author:        author,
+		Status:        "skipped",
+		Steps:         string(stepsJSON),
+		Logs:          logLine,
+		Url:           "",
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = o.queries.UpdateDeploymentStatus(ctx, db.UpdateDeploymentStatusParams{
+		ID:         depID,
+		Status:     "skipped",
+		DurationMs: 0,
+		FinishedAt: sql.NullTime{Time: now, Valid: true},
+		Steps:      string(stepsJSON),
+		Logs:       logLine,
+		Url:        "",
+	})
+	dep.FinishedAt = sql.NullTime{Time: now, Valid: true}
+	return &dep, nil
+}
+
+// TriggerDeploy initiates a new deployment pipeline for a given service.
+func (o *Orchestrator) TriggerDeploy(ctx context.Context, serviceID string) (*db.Deployment, error) {
+	return o.TriggerDeployWithParams(ctx, serviceID, "", "")
+}
+
+// TriggerDeployWithParams initiates a new deployment pipeline with optional branch and commitHash overrides.
+func (o *Orchestrator) TriggerDeployWithParams(ctx context.Context, serviceID, branch, commitHash string) (*db.Deployment, error) {
+	return o.triggerDeploy(ctx, serviceID, branch, commitHash, nil)
+}
+
+func (o *Orchestrator) triggerDeploy(ctx context.Context, serviceID, branch, commitHash string, onStart func()) (*db.Deployment, error) {
+	return o.triggerDeployAs(ctx, serviceID, branch, commitHash, "manual", "Manual deployment trigger", onStart)
+}
+
+// triggerDeployAs is triggerDeploy with the deployment's trigger and commit message set by the caller.
+func (o *Orchestrator) triggerDeployAs(ctx context.Context, serviceID, branch, commitHash, trigger, message string, onStart func()) (*db.Deployment, error) {
+	srv, err := o.queries.GetServiceByID(ctx, serviceID)
+	if err != nil {
+		return nil, fmt.Errorf("service not found: %w", err)
+	}
+
+	targetBranch := srv.Branch
+	if branch != "" {
+		targetBranch = branch
+	}
+
+	targetCommit := commitHash
+	if targetCommit != "" {
+		srv.CommitHash = targetCommit
+		_, _ = o.db.ExecContext(ctx, "UPDATE services SET commit_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", targetCommit, srv.ID)
+	} else if srv.Repository != "" {
+		// When deploying a Git repo without a pinned commit, leave targetCommit empty
+		// so agent git clone pulls the latest HEAD of targetBranch instead of reusing old image cache!
+		targetCommit = ""
+	} else {
+		targetCommit = srv.CommitHash
+	}
+
+	depID := "dep-" + randomHex(8)
+	initialSteps := []DeploymentStepJSON{
+		{Name: "Queued", Status: "running", StartedAt: formatStepTime(time.Now().UTC())},
+	}
+	stepsJSON, _ := json.Marshal(initialSteps)
+
+	node, errNode := o.queries.GetNodeByID(ctx, srv.NodeID)
+	nodeIP := "127.0.0.1"
+	if errNode == nil {
+		if node.PublicIp != "" {
+			nodeIP = node.PublicIp
+		} else if node.IpAddress != "" {
+			nodeIP = node.IpAddress
+		}
+	}
+	var previewDomain, previewURL string
+	if srv.Type != "database" {
+		previewDomain, previewURL = buildPreviewURL(targetCommit, depID, nodeIP)
+	}
+
+	dep, err := o.queries.CreateDeployment(ctx, db.CreateDeploymentParams{
+		ID:            depID,
+		ServiceID:     srv.ID,
+		CommitHash:    targetCommit,
+		CommitMessage: message,
+		Branch:        targetBranch,
+		Author:        "system",
+		Status:        "queued",
+		Steps:         string(stepsJSON),
+		Logs:          fmt.Sprintf("[%s] Deployment queued for service %s\n", time.Now().Format("15:04:05"), srv.Name),
+		Url:           previewURL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create deployment record: %w", err)
+	}
+
+	_, _ = o.RecordAudit(ctx, AuditLogInput{
+		Action:     "deploy_service",
+		TargetType: "service",
+		TargetID:   srv.ID,
+		TargetName: srv.Name,
+		Metadata: map[string]interface{}{
+			"deploymentId": depID,
+			"commitHash":   targetCommit,
+		},
+	})
+
+	// Run deployment pipeline asynchronously with updated service object
+	srv.CommitHash = targetCommit
+	srv.Branch = targetBranch // this deploy only; the service keeps its configured branch
+	_, _ = o.db.ExecContext(ctx, "UPDATE deployments SET config_snapshot = ?, trigger = ? WHERE id = ?", o.marshalDeploymentConfigSnapshot(ctx, srv), trigger, depID)
+	o.startPipeline(srv, depID, previewDomain, previewURL, onStart)
+
+	return &dep, nil
+}
+
+func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomain, previewURL string) {
+	bgCtx := context.Background()
+	pipeCtx, pipeCancel := context.WithCancel(bgCtx)
+	defer pipeCancel()
+
+	if !o.deployQ.registerActive(depID, pipeCancel) {
+		o.deployQ.unregisterActive(depID)
+		return
+	}
+	defer o.deployQ.unregisterActive(depID)
+
+	// Check if active agent is connected for this node
+	sess := o.GetAgentSession(srv.NodeID)
+	if sess != nil {
+		// Gather domains
+		domainsDB, _ := o.queries.ListServiceDomains(bgCtx, srv.ID)
+		domainList := make([]string, 0, len(domainsDB)+2)
+		var pathRoutes []PathRoute
+		composeSrv := strings.TrimSpace(srv.ComposeFile) != ""
+		for _, d := range domainsDB {
+			if pr, ok := pathRouteOf(d, composeSrv); ok {
+				pathRoutes = append(pathRoutes, pr)
+				continue
+			}
+			domainList = append(domainList, d.Domain)
+		}
+
+		// Compute node IP & canonical domain (e.g. goploy-demo-hello-43-156-243-241.sslip.io)
+		if srv.Type != "database" {
+			node, errNode := o.queries.GetNodeByID(bgCtx, srv.NodeID)
+			nodeIP := "127.0.0.1"
+			if errNode == nil {
+				if node.PublicIp != "" {
+					nodeIP = node.PublicIp
+				} else if node.IpAddress != "" {
+					nodeIP = node.IpAddress
+				}
+			}
+			cleanIP := "127.0.0.1"
+			if nodeIP != "" {
+				cleanIP = strings.Split(nodeIP, ":")[0]
+			}
+			dashedIP := strings.ReplaceAll(cleanIP, ".", "-")
+			canonicalDomain := fmt.Sprintf("%s-%s.sslip.io", srv.Slug, dashedIP)
+			domainList = append(domainList, canonicalDomain)
+
+			if previewDomain != "" && previewDomain != canonicalDomain {
+				domainList = append(domainList, previewDomain)
+			}
+		}
+
+		// Gather env vars
+		envMap := make(map[string]string)
+		// 1. Inherit project shared env vars
+		if projEnvs, err := o.queries.ListProjectEnvVars(bgCtx, srv.ProjectID); err == nil {
+			for _, pev := range projEnvs {
+				decrypted, _ := security.Decrypt(pev.Value)
+				envMap[pev.Key] = decrypted
+			}
+		}
+		// 2. Service env vars take precedence
+		envDB, _ := o.queries.ListServiceEnvVars(bgCtx, srv.ID)
+		for _, ev := range envDB {
+			decrypted, _ := security.Decrypt(ev.Value)
+			envMap[ev.Key] = decrypted
+		}
+		if _, hasRetention := envMap["GOPLOY_PREVIEW_RETENTION"]; !hasRetention {
+			if setting, err := o.queries.GetSetting(bgCtx, "preview_retention"); err == nil && setting.Value != "" {
+				envMap["GOPLOY_PREVIEW_RETENTION"] = setting.Value
+			} else {
+				envMap["GOPLOY_PREVIEW_RETENTION"] = "2"
+			}
+		}
+
+		// Ports
+		var ports []int32
+		_ = json.Unmarshal([]byte(srv.Ports), &ports)
+
+		// Preserve the original Queued StartedAt timestamp from deployment creation.
+		pipelineStart := time.Now().UTC()
+		queuedStartedStr := formatStepTime(pipelineStart)
+		queuedDuration := int64(0)
+		if existingDep, err := o.queries.GetDeploymentByID(bgCtx, depID); err == nil {
+			var existingSteps []DeploymentStepJSON
+			if err := json.Unmarshal([]byte(existingDep.Steps), &existingSteps); err == nil {
+				for _, st := range existingSteps {
+					if st.Name == "Queued" && st.StartedAt != "" {
+						queuedStartedStr = st.StartedAt
+						break
+					}
+				}
+			} else if !existingDep.StartedAt.IsZero() {
+				queuedStartedStr = formatStepTime(existingDep.StartedAt)
+			}
+			if qs, err := parseStepTime(queuedStartedStr); err == nil {
+				if d := pipelineStart.Sub(qs).Milliseconds(); d >= 0 {
+					queuedDuration = d
+				}
+			}
+		}
+
+		var stepsMu sync.Mutex
+		stepsState := []DeploymentStepJSON{
+			{
+				Name:       "Queued",
+				Status:     "success",
+				StartedAt:  queuedStartedStr,
+				FinishedAt: formatStepTime(pipelineStart),
+				DurationMS: queuedDuration,
+			},
+		}
+
+		doneCh := make(chan struct{})
+		var doneOnce sync.Once
+
+		sess.RegisterDeployLogCallback(depID, func(chunk *goployv1.DeployLogChunk) {
+			if o.deployQ.isCancelled(depID) || pipeCtx.Err() != nil {
+				return
+			}
+			now := time.Now().UTC()
+			nowStr := formatStepTime(now)
+			logMsg := fmt.Sprintf("[%s] [%s] %s\n", now.Format("15:04:05"), chunk.Step, chunk.Message)
+			status := "building"
+			if chunk.Step == "Deploy" || chunk.Step == "Health check" {
+				status = "deploying"
+			} else if chunk.Step == "Live" {
+				status = "live"
+			} else if chunk.IsError {
+				status = "failed"
+			}
+
+			// Automatically update deployment and service commit metadata when reported by agent
+			if chunk.Step == "Clone" && strings.HasPrefix(chunk.Message, "HEAD commit ") {
+				parts := strings.TrimPrefix(chunk.Message, "HEAD commit ")
+				hashAndRest := strings.SplitN(parts, ": ", 2)
+				if len(hashAndRest) > 0 {
+					extractedHash := strings.TrimSpace(hashAndRest[0])
+					if len(extractedHash) >= 7 {
+						extractedMsg := "Manual deployment trigger"
+						extractedAuthor := "system"
+						if len(hashAndRest) == 2 {
+							rest := hashAndRest[1]
+							if idx := strings.LastIndex(rest, " (by "); idx != -1 {
+								extractedMsg = strings.TrimSpace(rest[:idx])
+								extractedAuthor = strings.TrimSuffix(strings.TrimSpace(rest[idx+5:]), ")")
+							} else {
+								extractedMsg = strings.TrimSpace(rest)
+							}
+						}
+						_, _ = o.db.ExecContext(bgCtx, "UPDATE deployments SET commit_hash = ?, commit_message = ?, author = ? WHERE id = ?", extractedHash, extractedMsg, extractedAuthor, depID)
+						_, _ = o.db.ExecContext(bgCtx, "UPDATE services SET commit_hash = ? WHERE id = ?", extractedHash, srv.ID)
+					}
+				}
+			}
+
+			stepsMu.Lock()
+			stepFound := false
+			for i, st := range stepsState {
+				if st.Name == chunk.Step {
+					stepsState[i].Logs = append(stepsState[i].Logs, chunk.Message)
+					if chunk.IsError {
+						stepsState[i].Status = "failed"
+						if stepsState[i].FinishedAt == "" {
+							stepsState[i].FinishedAt = nowStr
+							if startTime, err := parseStepTime(st.StartedAt); err == nil {
+								if d := now.Sub(startTime).Milliseconds(); d >= 0 {
+									stepsState[i].DurationMS = d
+								}
+							}
+						}
+					}
+					stepFound = true
+					break
+				}
+			}
+
+			if !stepFound {
+				// Mark any previously running step as completed / success without touching already-finished steps.
+				for i, st := range stepsState {
+					if st.Status == "running" {
+						stepsState[i].Status = "success"
+						if stepsState[i].FinishedAt == "" {
+							stepsState[i].FinishedAt = nowStr
+							if st.StartedAt != "" {
+								if startTime, err := parseStepTime(st.StartedAt); err == nil {
+									if d := now.Sub(startTime).Milliseconds(); d >= 0 {
+										stepsState[i].DurationMS = d
+									}
+								}
+							}
+						}
+					}
+				}
+
+				stepStatus := "running"
+				if chunk.IsError {
+					stepStatus = "failed"
+				} else if chunk.Step == "Live" {
+					stepStatus = "success"
+				}
+
+				finishedAtStr := ""
+				if stepStatus == "success" || stepStatus == "failed" {
+					finishedAtStr = nowStr
+				}
+
+				stepsState = append(stepsState, DeploymentStepJSON{
+					Name:       chunk.Step,
+					Status:     stepStatus,
+					StartedAt:  nowStr,
+					FinishedAt: finishedAtStr,
+					Logs:       []string{chunk.Message},
+				})
+			}
+
+			if chunk.Step == "Live" {
+				for i := range stepsState {
+					if stepsState[i].Status != "failed" {
+						stepsState[i].Status = "success"
+						if stepsState[i].FinishedAt == "" {
+							stepsState[i].FinishedAt = nowStr
+							if startTime, err := parseStepTime(stepsState[i].StartedAt); err == nil {
+								if d := now.Sub(startTime).Milliseconds(); d >= 0 {
+									stepsState[i].DurationMS = d
+								}
+							}
+						}
+					}
+				}
+			}
+
+			stepsCopy := make([]DeploymentStepJSON, len(stepsState))
+			copy(stepsCopy, stepsState)
+			stepsBytes, _ := json.Marshal(stepsCopy)
+			stepsMu.Unlock()
+
+			_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+				ID:     depID,
+				Logs:   logMsg,
+				Status: status,
+				Steps:  string(stepsBytes),
+			})
+
+			o.bus.Publish(events.Event{
+				Type: events.EventDeploymentLog,
+				Payload: map[string]any{
+					"deployment_id": depID,
+					"service_id":    srv.ID,
+					"step":          chunk.Step,
+					"message":       logMsg,
+					"status":        status,
+					"is_error":      chunk.IsError,
+					"steps":         stepsCopy,
+				},
+			})
+
+			if chunk.Step == "Live" {
+				_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
+					ID:     srv.ID,
+					Status: "healthy",
+				})
+				o.bus.Publish(events.Event{
+					Type: events.EventServiceUpdated,
+					Payload: map[string]any{
+						"service_id": srv.ID,
+						"status":     "healthy",
+					},
+				})
+				doneOnce.Do(func() { close(doneCh) })
+			} else if chunk.IsError {
+				_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
+					ID:     srv.ID,
+					Status: "error",
+				})
+				o.bus.Publish(events.Event{
+					Type: events.EventServiceUpdated,
+					Payload: map[string]any{
+						"service_id": srv.ID,
+						"status":     "error",
+					},
+				})
+				doneOnce.Do(func() { close(doneCh) })
+			}
+		})
+		defer sess.UnregisterDeployLogCallback(depID)
+
+		if srv.Type == "database" {
+			envMap["_GOPLOY_SERVICE_TYPE"] = "database"
+			// Database services use protocol-specific readiness probes on the agent, never HTTP GET.
+			delete(envMap, "GOPLOY_HEALTHCHECK_PATH")
+		} else if srv.HealthCheckPath != "" {
+			envMap["GOPLOY_HEALTHCHECK_PATH"] = srv.HealthCheckPath
+			if srv.HealthCheckPort > 0 {
+				envMap["GOPLOY_HEALTHCHECK_PORT"] = fmt.Sprintf("%d", srv.HealthCheckPort)
+			}
+			if srv.HealthCheckInterval > 0 {
+				envMap["GOPLOY_HEALTHCHECK_INTERVAL"] = fmt.Sprintf("%d", srv.HealthCheckInterval)
+			}
+			if srv.HealthCheckTimeout > 0 {
+				envMap["GOPLOY_HEALTHCHECK_TIMEOUT"] = fmt.Sprintf("%d", srv.HealthCheckTimeout)
+			}
+			if srv.HealthCheckRetries > 0 {
+				envMap["GOPLOY_HEALTHCHECK_RETRIES"] = fmt.Sprintf("%d", srv.HealthCheckRetries)
+			}
+			if srv.HealthCheckInitialDelay > 0 {
+				envMap["GOPLOY_HEALTHCHECK_INITIAL_DELAY"] = fmt.Sprintf("%d", srv.HealthCheckInitialDelay)
+			}
+		}
+		if srv.MaintenanceMode == 1 {
+			envMap["GOPLOY_MAINTENANCE_MODE"] = "true"
+		}
+		if strings.TrimSpace(srv.Volumes) != "" && strings.TrimSpace(srv.Volumes) != "[]" {
+			envMap["_GOPLOY_VOLUMES"] = srv.Volumes
+		}
+		if strings.TrimSpace(srv.PortMappings) != "" && strings.TrimSpace(srv.PortMappings) != "[]" {
+			envMap["_GOPLOY_PORT_MAPPINGS"] = srv.PortMappings
+		}
+		if NormalizeServiceType(srv.Type, srv.Image, srv.Repository, srv.ComposeFile) == "compose" && srv.Repository != "" && strings.TrimSpace(srv.ComposeFile) == "" {
+			// Compose stack from git with no stored file: the agent checks out
+			// the repository and uses its own compose file.
+			envMap["_GOPLOY_COMPOSE_FROM_GIT"] = "1"
+		}
+		if strings.TrimSpace(srv.ComposeFile) != "" {
+			envMap["_GOPLOY_COMPOSE_FILE"] = srv.ComposeFile
+			domainsDB, _ := o.queries.ListServiceDomains(bgCtx, srv.ID)
+			routes, rerr := BuildComposeRoutes(srv, domainsDB, domainList[len(domainsDB):])
+			if rerr != nil {
+				// The agent fails the deploy with this message instead of routing to a guessed container.
+				envMap["_GOPLOY_DOMAIN_ROUTES_ERROR"] = rerr.Error()
+			} else if len(routes) > 0 {
+				b, _ := json.Marshal(routes)
+				envMap["_GOPLOY_DOMAIN_ROUTES"] = string(b)
+			}
+		}
+		if len(pathRoutes) > 0 {
+			b, _ := json.Marshal(pathRoutes)
+			envMap["_GOPLOY_PATH_ROUTES"] = string(b)
+		}
+		replicas := srv.Replicas
+		if replicas < 1 {
+			replicas = 1
+		}
+		envMap["_GOPLOY_REPLICAS"] = fmt.Sprintf("%d", replicas)
+		// An autoscale deploy only changes the replica count, so it replaces the live revision
+		// instead of adding another one next to it.
+		var depTrigger string
+		_ = o.db.QueryRowContext(bgCtx, "SELECT trigger FROM deployments WHERE id = ?", depID).Scan(&depTrigger)
+		if depTrigger == "autoscale" {
+			envMap["_GOPLOY_REPLACE_LIVE"] = "true"
+		}
+		var activeRegistry *db.Registry
+		if srv.RegistryID != "" {
+			if reg, err := o.queries.GetRegistryByID(bgCtx, srv.RegistryID); err == nil {
+				activeRegistry = &reg
+			}
+		} else if srv.Image != "" {
+			if regs, err := o.queries.ListRegistries(bgCtx); err == nil {
+				for _, r := range regs {
+					cleanURL := strings.TrimPrefix(strings.TrimPrefix(r.ServerUrl, "https://"), "http://")
+					cleanURL = strings.TrimSuffix(cleanURL, "/")
+					if strings.HasPrefix(srv.Image, cleanURL+"/") || strings.HasPrefix(srv.Image, cleanURL+":") {
+						activeRegistry = &r
+						break
+					}
+					if strings.Contains(cleanURL, "docker.io") && (strings.HasPrefix(srv.Image, "docker.io/") || (!strings.Contains(srv.Image, "/") && !strings.Contains(srv.Image, "."))) {
+						activeRegistry = &r
+						break
+					}
+				}
+			}
+		}
+
+		if activeRegistry != nil {
+			regPassword, _ := security.Decrypt(activeRegistry.Password)
+			serverAddr := activeRegistry.ServerUrl
+			if strings.Contains(serverAddr, "docker.io") {
+				serverAddr = "https://index.docker.io/v1/"
+			}
+			authConfig := map[string]string{
+				"username":      activeRegistry.Username,
+				"password":      regPassword,
+				"serveraddress": serverAddr,
+			}
+			if authBytes, err := json.Marshal(authConfig); err == nil {
+				envMap["_GOPLOY_REGISTRY_AUTH"] = base64.StdEncoding.EncodeToString(authBytes)
+			}
+		}
+
+		deployReq := &goployv1.DeployRequest{
+			DeploymentId:  depID,
+			ServiceId:     srv.ID,
+			ServiceName:   srv.Slug,
+			Repository:    o.AuthenticatedCloneURL(bgCtx, srv.Repository),
+			Branch:        srv.Branch,
+			CommitHash:    srv.CommitHash,
+			Dockerfile:    EffectiveDockerfile(srv),
+			BuildCommand:  srv.BuildCommand,
+			Image:         srv.Image,
+			Ports:         ports,
+			Domains:       domainList,
+			EnvVars:       envMap,
+			CpuLimit:      srv.CpuLimit,
+			MemoryLimitMb: srv.MemoryLimitMb,
+			PublishToHost: srv.PublishToHost != 0,
+		}
+
+		select {
+		case sess.TaskChan <- &goployv1.MasterTask{
+			TaskId: depID,
+			NodeId: sess.NodeID,
+			Task: &goployv1.MasterTask_Deploy{
+				Deploy: deployReq,
+			},
+		}:
+		case <-time.After(5 * time.Second):
+			logMsg := fmt.Sprintf("[%s] Error: Agent task queue full\n", time.Now().Format("15:04:05"))
+			_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+				ID:     depID,
+				Logs:   logMsg,
+				Status: "failed",
+				Steps:  "[]",
+			})
+			_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
+				ID:     srv.ID,
+				Status: "error",
+			})
+			return
+		}
+
+		select {
+		case <-pipeCtx.Done():
+			// Cancelled while active; CancelDeployment has already persisted status="cancelled"
+			// and preserved the previous live service state. Never overwrite with failed or trigger rollback.
+			return
+		case <-doneCh:
+			if o.deployQ.isCancelled(depID) || pipeCtx.Err() != nil {
+				return
+			}
+			now := time.Now().UTC()
+			stepsMu.Lock()
+			finalStatus := "live"
+			for _, s := range stepsState {
+				if s.Status == "failed" {
+					finalStatus = "failed"
+					break
+				}
+			}
+			finalStepsBytes, _ := json.Marshal(stepsState)
+			stepsMu.Unlock()
+			curDep, err := o.queries.GetDeploymentByID(bgCtx, depID)
+			if err == nil {
+				durationMs := now.Sub(curDep.CreatedAt).Milliseconds()
+				_ = o.queries.UpdateDeploymentStatus(bgCtx, db.UpdateDeploymentStatusParams{
+					ID:         depID,
+					Status:     finalStatus,
+					DurationMs: durationMs,
+					FinishedAt: sql.NullTime{Time: now, Valid: true},
+					Steps:      string(finalStepsBytes),
+					Logs:       curDep.Logs,
+					Url:        previewURL,
+				})
+				if finalStatus == "live" {
+					// Only one deployment serves traffic; older live ones stay as rollback targets.
+					_, _ = o.db.ExecContext(bgCtx, "UPDATE deployments SET status = 'superseded' WHERE service_id = ? AND id != ? AND status = 'live'", srv.ID, depID)
+					if curDep.CommitHash != "" {
+						_, _ = o.db.ExecContext(bgCtx, "UPDATE services SET commit_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", curDep.CommitHash, srv.ID)
+						srv.CommitHash = curDep.CommitHash
+					}
+					// Refresh config snapshot upon reaching live so commit/branch resolved during clone are recorded.
+					_, _ = o.db.ExecContext(bgCtx, "UPDATE deployments SET config_snapshot = ? WHERE id = ?", o.marshalDeploymentConfigSnapshot(bgCtx, srv), depID)
+				}
+
+				o.DispatchDeploymentNotification(bgCtx, DeploymentNotificationData{
+					ServiceName: srv.Name,
+					CommitHash:  curDep.CommitHash,
+					Branch:      curDep.Branch,
+					Status:      finalStatus,
+					DurationMs:  durationMs,
+					URL:         previewURL,
+				})
+			}
+
+			// Auto-Rollback on Health Check Failure
+			if finalStatus == "failed" {
+				// Never trigger auto-rollback if this deployment was itself a rollback attempt (hard stop).
+				var depTrigger string
+				_ = o.db.QueryRowContext(bgCtx, "SELECT trigger FROM deployments WHERE id = ?", depID).Scan(&depTrigger)
+				if depTrigger == "auto_rollback" || depTrigger == "manual_rollback" {
+					stopMsg := fmt.Sprintf("[%s] [Auto-Rollback Stopped] Rollback deployment failed; refusing to trigger another auto-rollback to prevent an infinite loop.\n",
+						time.Now().Format("15:04:05"))
+					_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+						ID:     depID,
+						Logs:   stopMsg,
+						Status: "failed",
+						Steps:  string(finalStepsBytes),
+					})
+					o.bus.Publish(events.Event{
+						Type: events.EventDeploymentLog,
+						Payload: map[string]any{
+							"deployment_id": depID,
+							"service_id":    srv.ID,
+							"step":          "Health check",
+							"message":       stopMsg,
+							"status":        "failed",
+							"is_error":      true,
+						},
+					})
+					return
+				}
+
+				var autoRollbackEnabled int64 = 1
+				_ = o.db.QueryRowContext(bgCtx, "SELECT auto_rollback_enabled FROM services WHERE id = ?", srv.ID).Scan(&autoRollbackEnabled)
+				if autoRollbackEnabled == 0 {
+					disabledMsg := fmt.Sprintf("[%s] [Auto-Rollback Disabled] Health check failure detected. Auto-rollback is disabled in service settings. Container remains in failed state for manual debugging.\n",
+						time.Now().Format("15:04:05"))
+					_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+						ID:     depID,
+						Logs:   disabledMsg,
+						Status: "failed",
+						Steps:  string(finalStepsBytes),
+					})
+					o.bus.Publish(events.Event{
+						Type: events.EventDeploymentLog,
+						Payload: map[string]any{
+							"deployment_id": depID,
+							"service_id":    srv.ID,
+							"step":          "Health check",
+							"message":       disabledMsg,
+							"status":        "failed",
+						},
+					})
+					return
+				}
+
+				allDeps, errList := o.queries.ListDeploymentsByService(bgCtx, srv.ID)
+				var lastHealthy *db.Deployment
+				if errList == nil {
+					for _, d := range allDeps {
+						if d.ID != depID && (d.Status == "live" || d.Status == "healthy" || d.Status == "superseded") {
+							copyD := d
+							lastHealthy = &copyD
+							break
+						}
+					}
+				}
+
+				if lastHealthy != nil {
+					autoRollbackMsg := fmt.Sprintf("[%s] [Auto-Rollback] Health check failure detected. Automatically triggering rollback to previous stable deployment: %s (%s)...\n",
+						time.Now().Format("15:04:05"), lastHealthy.ID, lastHealthy.CommitHash)
+					_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+						ID:     depID,
+						Logs:   autoRollbackMsg,
+						Status: "failed_rolled_back",
+						Steps:  string(finalStepsBytes),
+					})
+					o.bus.Publish(events.Event{
+						Type: events.EventDeploymentLog,
+						Payload: map[string]any{
+							"deployment_id": depID,
+							"service_id":    srv.ID,
+							"step":          "Health check",
+							"message":       autoRollbackMsg,
+							"status":        "failed_rolled_back",
+						},
+					})
+					_, _ = o.RecordAudit(bgCtx, AuditLogInput{
+						Action:     "auto_rollback_triggered",
+						TargetType: "service",
+						TargetID:   srv.ID,
+						TargetName: srv.Name,
+						Metadata: map[string]any{
+							"failedDeployment": depID,
+							"targetDeployment": lastHealthy.ID,
+							"reason":           "health_check_failed",
+						},
+					})
+
+					go func(targetID string) {
+						time.Sleep(500 * time.Millisecond)
+						_, _ = o.rollbackDeployment(context.Background(), targetID, "auto_rollback")
+					}(lastHealthy.ID)
+				}
+			}
+			return
+		case <-time.After(15 * time.Minute):
+			logMsg := fmt.Sprintf("[%s] Error: Deployment timeout after 15 minutes\n", time.Now().Format("15:04:05"))
+			_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+				ID:     depID,
+				Logs:   logMsg,
+				Status: "failed",
+				Steps:  "[]",
+			})
+			_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
+				ID:     srv.ID,
+				Status: "error",
+			})
+			return
+		}
+	}
+
+	// No active agent session connected for this node
+	now := time.Now().UTC()
+	errMsg := fmt.Sprintf("[%s] Error: No active agent connected for node %s. Deployment failed.\n", now.Format("15:04:05"), srv.NodeID)
+	curDep, err := o.queries.GetDeploymentByID(bgCtx, depID)
+	queuedStartStr := formatStepTime(now)
+	queuedDur := int64(0)
+	if err == nil {
+		var existingSteps []DeploymentStepJSON
+		if jsonErr := json.Unmarshal([]byte(curDep.Steps), &existingSteps); jsonErr == nil {
+			for _, st := range existingSteps {
+				if st.Name == "Queued" && st.StartedAt != "" {
+					queuedStartStr = st.StartedAt
+					break
+				}
+			}
+		}
+		if qs, parseErr := parseStepTime(queuedStartStr); parseErr == nil {
+			if d := now.Sub(qs).Milliseconds(); d >= 0 {
+				queuedDur = d
+			}
+		}
+	}
+	failedSteps := []DeploymentStepJSON{
+		{Name: "Queued", Status: "success", StartedAt: queuedStartStr, FinishedAt: formatStepTime(now), DurationMS: queuedDur},
+		{Name: "Deploy", Status: "failed", StartedAt: formatStepTime(now), FinishedAt: formatStepTime(now), Logs: []string{errMsg}},
+	}
+	stepsBytes, _ := json.Marshal(failedSteps)
+	_ = o.queries.AppendDeploymentLog(bgCtx, db.AppendDeploymentLogParams{
+		ID:     depID,
+		Logs:   errMsg,
+		Status: "failed",
+		Steps:  string(stepsBytes),
+	})
+
+	durationMs := int64(0)
+	if err == nil {
+		durationMs = now.Sub(curDep.CreatedAt).Milliseconds()
+	}
+	_ = o.queries.UpdateDeploymentStatus(bgCtx, db.UpdateDeploymentStatusParams{
+		ID:         depID,
+		Status:     "failed",
+		DurationMs: durationMs,
+		FinishedAt: sql.NullTime{Time: now, Valid: true},
+		Steps:      string(stepsBytes),
+		Logs:       errMsg,
+		Url:        previewURL,
+	})
+
+	o.DispatchDeploymentNotification(bgCtx, DeploymentNotificationData{
+		ServiceName: srv.Name,
+		Status:      "failed",
+		DurationMs:  durationMs,
+		ErrorMsg:    errMsg,
+	})
+
+	_ = o.queries.UpdateServiceStatus(bgCtx, db.UpdateServiceStatusParams{
+		ID:     srv.ID,
+		Status: "error",
+	})
+
+	o.bus.Publish(events.Event{
+		Type: events.EventDeploymentLog,
+		Payload: map[string]any{
+			"deployment_id": depID,
+			"service_id":    srv.ID,
+			"step":          "Deploy",
+			"message":       errMsg,
+			"status":        "failed",
+			"is_error":      true,
+		},
+	})
+}
+
+// GetDeployment retrieves deployment details.
+func (o *Orchestrator) GetDeployment(ctx context.Context, depID string) (db.Deployment, error) {
+	return o.queries.GetDeploymentByID(ctx, depID)
+}
+
+// ErrInvalidRollbackTarget indicates a deployment cannot be used as a rollback target (e.g. failed).
+// ErrNodeNotFound means a service was asked to run on a node that is not registered.
+var ErrNodeNotFound = errors.New("node not found")
+
+var ErrInvalidRollbackTarget = errors.New("cannot rollback to a failed deployment")
+
+// ErrDeploymentNotCancellable indicates a deployment is already in a terminal state and cannot be cancelled.
+var ErrDeploymentNotCancellable = errors.New("deployment cannot be cancelled in its current state")
+
+// CancelDeployment cancels a queued, building, or deploying deployment.
+// Queued deployments are cancelled immediately without affecting the live service;
+// active deployments cancel their pipeline context and signal the worker agent via "cancel-deploy".
+func (o *Orchestrator) CancelDeployment(ctx context.Context, depID string) (db.Deployment, error) {
+	dep, err := o.queries.GetDeploymentByID(ctx, depID)
+	if err != nil {
+		return db.Deployment{}, err
+	}
+
+	switch dep.Status {
+	case "queued", "building", "deploying":
+	default:
+		return db.Deployment{}, fmt.Errorf("%w: %s", ErrDeploymentNotCancellable, dep.Status)
+	}
+
+	srv, srvErr := o.queries.GetServiceByID(ctx, dep.ServiceID)
+	activeCancel := o.deployQ.markCancelled(depID)
+	o.deployQ.clearPendingEnv(dep.ServiceID, depID)
+
+	wasRunning := dep.Status == "building" || dep.Status == "deploying" || activeCancel != nil
+	if activeCancel != nil {
+		activeCancel()
+	}
+
+	if wasRunning && srvErr == nil && srv.NodeID != "" && o.GetAgentSession(srv.NodeID) != nil {
+		cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = o.DispatchContainerAction(cancelCtx, srv.NodeID, depID, "cancel-deploy")
+		cancelTimeout()
+	}
+
+	now := time.Now().UTC()
+	nowStr := formatStepTime(now)
+	var steps []DeploymentStepJSON
+	if dep.Steps != "" {
+		_ = json.Unmarshal([]byte(dep.Steps), &steps)
+	}
+	hasCancelledStep := false
+	for i := range steps {
+		if steps[i].Status == "running" {
+			steps[i].Status = "cancelled"
+			if steps[i].FinishedAt == "" {
+				steps[i].FinishedAt = nowStr
+				if startTime, err := parseStepTime(steps[i].StartedAt); err == nil {
+					if d := now.Sub(startTime).Milliseconds(); d >= 0 {
+						steps[i].DurationMS = d
+					}
+				}
+			}
+		}
+		if steps[i].Name == "Cancelled" {
+			hasCancelledStep = true
+		}
+	}
+	if !hasCancelledStep {
+		steps = append(steps, DeploymentStepJSON{
+			Name:       "Cancelled",
+			Status:     "cancelled",
+			StartedAt:  nowStr,
+			FinishedAt: nowStr,
+			DurationMS: 0,
+			Logs:       []string{"Deployment cancelled by user"},
+		})
+	}
+	stepsBytes, _ := json.Marshal(steps)
+	cancelLogLine := fmt.Sprintf("[%s] Deployment cancelled by user\n", now.Format("15:04:05"))
+	updatedLogs := dep.Logs + cancelLogLine
+	durationMs := now.Sub(dep.CreatedAt).Milliseconds()
+	if durationMs < 0 {
+		durationMs = 0
+	}
+
+	if err := o.queries.UpdateDeploymentStatus(ctx, db.UpdateDeploymentStatusParams{
+		ID:         depID,
+		Status:     "cancelled",
+		DurationMs: durationMs,
+		FinishedAt: sql.NullTime{Time: now, Valid: true},
+		Steps:      string(stepsBytes),
+		Logs:       updatedLogs,
+		Url:        dep.Url,
+	}); err != nil {
+		return db.Deployment{}, err
+	}
+
+	// Preserve or restore live service health if another live deployment exists
+	if srvErr == nil {
+		var liveCount int
+		_ = o.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM deployments WHERE service_id = ? AND id != ? AND status = 'live'", srv.ID, depID).Scan(&liveCount)
+		if liveCount > 0 && srv.Status != "healthy" && srv.Status != "maintenance" && srv.Status != "stopped" {
+			_ = o.queries.UpdateServiceStatus(ctx, db.UpdateServiceStatusParams{
+				ID:     srv.ID,
+				Status: "healthy",
+			})
+			o.bus.Publish(events.Event{
+				Type: events.EventServiceUpdated,
+				Payload: map[string]any{
+					"service_id": srv.ID,
+					"status":     "healthy",
+				},
+			})
+		}
+	}
+
+	o.bus.Publish(events.Event{
+		Type: events.EventDeploymentLog,
+		Payload: map[string]any{
+			"deployment_id": depID,
+			"service_id":    dep.ServiceID,
+			"step":          "Cancelled",
+			"message":       cancelLogLine,
+			"status":        "cancelled",
+			"done":          true,
+			"steps":         steps,
+		},
+	})
+
+	targetName := dep.ServiceID
+	if srvErr == nil && srv.Name != "" {
+		targetName = srv.Name
+	}
+	_, _ = o.RecordAudit(ctx, AuditLogInput{
+		Action:     "cancel_deployment",
+		TargetType: "deployment",
+		TargetID:   depID,
+		TargetName: targetName,
+		Metadata: map[string]any{
+			"serviceId":      dep.ServiceID,
+			"previousStatus": dep.Status,
+		},
+	})
+
+	return o.queries.GetDeploymentByID(ctx, depID)
+}
+
+// RollbackDeployment reverts a service to the revision and known-good config of a specified deployment.
+func (o *Orchestrator) RollbackDeployment(ctx context.Context, depID string) (*db.Deployment, error) {
+	return o.rollbackDeployment(ctx, depID, "manual_rollback")
+}
+
+func (o *Orchestrator) rollbackDeployment(ctx context.Context, depID, trigger string) (*db.Deployment, error) {
+	targetDep, err := o.queries.GetDeploymentByID(ctx, depID)
+	if err != nil {
+		return nil, fmt.Errorf("deployment %s not found: %w", depID, err)
+	}
+	if targetDep.Status == "failed" {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidRollbackTarget, depID)
+	}
+
+	srv, err := o.queries.GetServiceByID(ctx, targetDep.ServiceID)
+	if err != nil {
+		return nil, fmt.Errorf("service not found: %w", err)
+	}
+
+	// Restore the last known-good runtime & health-check config snapshot if captured on targetDep.
+	var snapRaw string
+	_ = o.db.QueryRowContext(ctx, "SELECT config_snapshot FROM deployments WHERE id = ?", targetDep.ID).Scan(&snapRaw)
+	if snapRaw != "" {
+		var snap DeploymentConfigSnapshot
+		if err := json.Unmarshal([]byte(snapRaw), &snap); err == nil {
+			if snap.Image != "" {
+				srv.Image = snap.Image
+			}
+			if snap.Ports != "" {
+				srv.Ports = snap.Ports
+			}
+			if snap.HealthCheckPath != "" {
+				srv.HealthCheckPath = snap.HealthCheckPath
+			}
+			srv.HealthCheckPort = snap.HealthCheckPort
+			if snap.HealthCheckInterval > 0 {
+				srv.HealthCheckInterval = snap.HealthCheckInterval
+			}
+			if snap.HealthCheckTimeout > 0 {
+				srv.HealthCheckTimeout = snap.HealthCheckTimeout
+			}
+			if snap.HealthCheckRetries > 0 {
+				srv.HealthCheckRetries = snap.HealthCheckRetries
+			}
+			srv.HealthCheckInitialDelay = snap.HealthCheckInitialDelay
+			if snap.Env != nil {
+				o.restoreServiceEnv(ctx, srv.ID, snap.Env)
+			}
+		}
+	}
+
+	// Update service's active revision and restored runtime config in DB
+	srv.CommitHash = targetDep.CommitHash
+	_, _ = o.db.ExecContext(ctx, `
+		UPDATE services SET
+			commit_hash = ?,
+			image = ?,
+			ports = ?,
+			health_check_path = ?,
+			health_check_port = ?,
+			health_check_interval = ?,
+			health_check_timeout = ?,
+			health_check_retries = ?,
+			health_check_initial_delay = ?,
+			updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?`,
+		srv.CommitHash,
+		srv.Image,
+		srv.Ports,
+		srv.HealthCheckPath,
+		srv.HealthCheckPort,
+		srv.HealthCheckInterval,
+		srv.HealthCheckTimeout,
+		srv.HealthCheckRetries,
+		srv.HealthCheckInitialDelay,
+		srv.ID,
+	)
+
+	newDepID := "dep-" + randomHex(8)
+	initialSteps := []DeploymentStepJSON{
+		{Name: "Queued", Status: "running", StartedAt: formatStepTime(time.Now().UTC())},
+	}
+	stepsJSON, _ := json.Marshal(initialSteps)
+
+	node, errNode := o.queries.GetNodeByID(ctx, srv.NodeID)
+	nodeIP := "127.0.0.1"
+	if errNode == nil {
+		if node.PublicIp != "" {
+			nodeIP = node.PublicIp
+		} else if node.IpAddress != "" {
+			nodeIP = node.IpAddress
+		}
+	}
+	var previewDomain, previewURL string
+	if srv.Type != "database" {
+		previewDomain, previewURL = buildPreviewURL(srv.CommitHash, newDepID, nodeIP)
+	}
+
+	shortCommit := srv.CommitHash
+	if len(shortCommit) > 7 {
+		shortCommit = shortCommit[:7]
+	}
+	msg := fmt.Sprintf("Rollback to %s", shortCommit)
+	if targetDep.CommitMessage != "" {
+		msg = fmt.Sprintf("Rollback to %s (%s)", shortCommit, targetDep.CommitMessage)
+	}
+
+	dep, err := o.queries.CreateDeployment(ctx, db.CreateDeploymentParams{
+		ID:            newDepID,
+		ServiceID:     srv.ID,
+		CommitHash:    srv.CommitHash,
+		CommitMessage: msg,
+		Branch:        srv.Branch,
+		Author:        "system",
+		Status:        "queued",
+		Steps:         string(stepsJSON),
+		Logs:          fmt.Sprintf("[%s] Rollback deployment queued for service %s to %s\n", time.Now().Format("15:04:05"), srv.Name, shortCommit),
+		Url:           previewURL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create rollback deployment record: %w", err)
+	}
+
+	_, _ = o.RecordAudit(ctx, AuditLogInput{
+		Action:     "rollback_service",
+		TargetType: "service",
+		TargetID:   srv.ID,
+		TargetName: srv.Name,
+		Metadata: map[string]interface{}{
+			"deploymentId": newDepID,
+			"targetCommit": srv.CommitHash,
+			"rollbackFrom": targetDep.ID,
+		},
+	})
+
+	_, _ = o.db.ExecContext(ctx, "UPDATE deployments SET config_snapshot = ?, trigger = ? WHERE id = ?", o.marshalDeploymentConfigSnapshot(ctx, srv), trigger, newDepID)
+	o.startPipeline(srv, newDepID, previewDomain, previewURL, nil)
+
+	return &dep, nil
+}
+
+// restoreServiceEnv replaces the service's env vars with a rollback target's snapshot so the
+// rollback deployment runs with the env that was healthy, not the one that just failed.
+func (o *Orchestrator) restoreServiceEnv(ctx context.Context, serviceID string, env []SnapshotEnvVar) {
+	_ = o.queries.DeleteServiceEnvVars(ctx, serviceID)
+	for _, ev := range env {
+		_, _ = o.queries.CreateServiceEnvVar(ctx, db.CreateServiceEnvVarParams{
+			ID:        "env-" + randomHex(8),
+			ServiceID: serviceID,
+			Key:       ev.Key,
+			Value:     ev.Value,
+			IsSecret:  ev.IsSecret,
+		})
+	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func cleanAlnum(s string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+func buildPreviewURL(commitHash, depID, nodeIP string) (domain string, url string) {
+	cleanIP := "127.0.0.1"
+	if nodeIP != "" {
+		cleanIP = strings.Split(nodeIP, ":")[0]
+	}
+	dashedIP := strings.ReplaceAll(cleanIP, ".", "-")
+
+	cleanCommit := cleanAlnum(commitHash)
+	commit8 := ""
+	if len(cleanCommit) >= 8 {
+		commit8 = cleanCommit[:8]
+	} else if cleanCommit != "" && cleanCommit != "main" {
+		commit8 = cleanCommit + strings.Repeat("0", 8-len(cleanCommit))
+	} else {
+		cleanDep := cleanAlnum(strings.TrimPrefix(depID, "dep-"))
+		if len(cleanDep) >= 8 {
+			commit8 = cleanDep[:8]
+		} else {
+			commit8 = "abc123ef"
+		}
+	}
+
+	domain = fmt.Sprintf("%s-%s.sslip.io", commit8, dashedIP)
+	return domain, "http://" + domain
+}

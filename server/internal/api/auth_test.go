@@ -1,0 +1,829 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ptkrisnaanggara/goploy/internal/events"
+	"github.com/ptkrisnaanggara/goploy/internal/orchestrator"
+	"github.com/ptkrisnaanggara/goploy/internal/security"
+	"github.com/ptkrisnaanggara/goploy/internal/store"
+	"github.com/ptkrisnaanggara/goploy/internal/store/db"
+)
+
+func TestAuthLogin(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	// Seed admin user
+	if err := store.SeedDefaultAdmin(context.Background(), db, "admin@goploy.local", "secret123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(db, bus, "test-secret")
+	router := NewRouter(db, orch)
+
+	// Case 1: Wrong password
+	invalidBody, _ := json.Marshal(LoginRequest{
+		Email:    "admin@goploy.local",
+		Password: "wrongpassword",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(invalidBody))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Case 2: Correct password
+	validBody, _ := json.Marshal(LoginRequest{
+		Email:    "admin@goploy.local",
+		Password: "secret123",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(validBody))
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", w2.Code, w2.Body.String())
+	}
+
+	var resp LoginResponse
+	if err := json.Unmarshal(w2.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	if resp.User.Email != "admin@goploy.local" {
+		t.Errorf("expected user email admin@goploy.local, got %s", resp.User.Email)
+	}
+	if resp.Token == "" {
+		t.Errorf("expected non-empty token")
+	}
+
+	// Case 2b: Unauthenticated request to protected endpoint MUST return 401
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	unauthW := httptest.NewRecorder()
+	router.ServeHTTP(unauthW, unauthReq)
+	if unauthW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for unauthenticated /auth/me, got %d", unauthW.Code)
+	}
+
+	// Case 3: GET /api/v1/auth/me
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req3.Header.Set("Authorization", "Bearer "+resp.Token)
+	w3 := httptest.NewRecorder()
+	router.ServeHTTP(w3, req3)
+
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /auth/me, got %d", w3.Code)
+	}
+
+	// Case 4: PUT /api/v1/auth/profile
+	profBody, _ := json.Marshal(UpdateProfileRequest{
+		Name:      "Alex Lead",
+		Email:     "alex@goploy.local",
+		AvatarURL: "https://example.com/avatar.png",
+	})
+	reqProf := httptest.NewRequest(http.MethodPut, "/api/v1/auth/profile", bytes.NewReader(profBody))
+	reqProf.Header.Set("Content-Type", "application/json")
+	reqProf.Header.Set("Authorization", "Bearer "+resp.Token)
+	wProf := httptest.NewRecorder()
+	router.ServeHTTP(wProf, reqProf)
+
+	if wProf.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for update profile, got %d: %s", wProf.Code, wProf.Body.String())
+	}
+
+	var updatedUser AuthUserResponse
+	if err := json.Unmarshal(wProf.Body.Bytes(), &updatedUser); err != nil {
+		t.Fatalf("failed to decode updated user: %v", err)
+	}
+	if updatedUser.Name != "Alex Lead" || updatedUser.Email != "alex@goploy.local" {
+		t.Errorf("unexpected updated user: %+v", updatedUser)
+	}
+
+	// Case 5: PUT /api/v1/auth/password (wrong current password)
+	badPwdBody, _ := json.Marshal(ChangePasswordRequest{
+		CurrentPassword: "wrongpassword",
+		NewPassword:     "newsecret123456",
+	})
+	reqBadPwd := httptest.NewRequest(http.MethodPut, "/api/v1/auth/password", bytes.NewReader(badPwdBody))
+	reqBadPwd.Header.Set("Content-Type", "application/json")
+	reqBadPwd.Header.Set("Authorization", "Bearer "+resp.Token)
+	wBadPwd := httptest.NewRecorder()
+	router.ServeHTTP(wBadPwd, reqBadPwd)
+	if wBadPwd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong current password, got %d", wBadPwd.Code)
+	}
+
+	// Case 6: PUT /api/v1/auth/password (valid current password)
+	goodPwdBody, _ := json.Marshal(ChangePasswordRequest{
+		CurrentPassword: "secret123",
+		NewPassword:     "newsecret123456",
+	})
+	reqGoodPwd := httptest.NewRequest(http.MethodPut, "/api/v1/auth/password", bytes.NewReader(goodPwdBody))
+	reqGoodPwd.Header.Set("Content-Type", "application/json")
+	reqGoodPwd.Header.Set("Authorization", "Bearer "+resp.Token)
+	wGoodPwd := httptest.NewRecorder()
+	router.ServeHTTP(wGoodPwd, reqGoodPwd)
+	if wGoodPwd.Code != http.StatusOK {
+		t.Fatalf("expected 200 for good password change, got %d", wGoodPwd.Code)
+	}
+
+	// Case 8: 2FA setup and verified enable
+	reqSetup2FA := httptest.NewRequest(http.MethodPost, "/api/v1/auth/2fa/setup", nil)
+	reqSetup2FA.Header.Set("Authorization", "Bearer "+resp.Token)
+	wSetup2FA := httptest.NewRecorder()
+	router.ServeHTTP(wSetup2FA, reqSetup2FA)
+	if wSetup2FA.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 2FA setup, got %d: %s", wSetup2FA.Code, wSetup2FA.Body.String())
+	}
+	var setup2FAResp struct {
+		Secret     string `json:"secret"`
+		OTPAuthURL string `json:"otpauthUrl"`
+	}
+	_ = json.Unmarshal(wSetup2FA.Body.Bytes(), &setup2FAResp)
+	valid2FACode, err := security.GenerateTOTPCode(setup2FAResp.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode failed: %v", err)
+	}
+	twoFABody, _ := json.Marshal(TwoFASetting{
+		Enabled: true,
+		Code:    valid2FACode,
+	})
+	req2FA := httptest.NewRequest(http.MethodPut, "/api/v1/auth/2fa", bytes.NewReader(twoFABody))
+	req2FA.Header.Set("Authorization", "Bearer "+resp.Token)
+	w2FA := httptest.NewRecorder()
+	router.ServeHTTP(w2FA, req2FA)
+	if w2FA.Code != http.StatusOK {
+		t.Fatalf("expected 200 for update 2FA, got %d: %s", w2FA.Code, w2FA.Body.String())
+	}
+
+	// Case 9: Sessions
+	reqSess := httptest.NewRequest(http.MethodGet, "/api/v1/auth/sessions", nil)
+	reqSess.Header.Set("Authorization", "Bearer "+resp.Token)
+	wSess := httptest.NewRecorder()
+	router.ServeHTTP(wSess, reqSess)
+	if wSess.Code != http.StatusOK {
+		t.Fatalf("expected 200 for get sessions, got %d", wSess.Code)
+	}
+
+	// Case 10: Logout revokes session and clears cookie
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqLogout.Header.Set("Authorization", "Bearer "+resp.Token)
+	wLogout := httptest.NewRecorder()
+	router.ServeHTTP(wLogout, reqLogout)
+	if wLogout.Code != http.StatusOK {
+		t.Fatalf("expected 200 for logout, got %d", wLogout.Code)
+	}
+
+	// Verify cookie was cleared
+	setCookieHeader := wLogout.Header().Get("Set-Cookie")
+	if !strings.Contains(setCookieHeader, sessionCookieName) {
+		t.Fatalf("expected Set-Cookie to clear %s, got: %s", sessionCookieName, setCookieHeader)
+	}
+
+	// Session token should no longer be valid for protected endpoints
+	reqAfterLogout := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqAfterLogout.Header.Set("Authorization", "Bearer "+resp.Token)
+	wAfterLogout := httptest.NewRecorder()
+	router.ServeHTTP(wAfterLogout, reqAfterLogout)
+	if wAfterLogout.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for /auth/me after logout, got %d", wAfterLogout.Code)
+	}
+
+	// Calling logout again when unauthenticated should still return 200 OK
+	reqLogoutAgain := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	wLogoutAgain := httptest.NewRecorder()
+	router.ServeHTTP(wLogoutAgain, reqLogoutAgain)
+	if wLogoutAgain.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthenticated logout, got %d", wLogoutAgain.Code)
+	}
+}
+
+func TestUserManagementAndPermissions(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	if err := store.SeedDefaultAdmin(context.Background(), db, "admin@goploy.local", "secret123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(db, bus, "test-secret")
+	router := newTestRouter(t, db, orch)
+
+	// 1. Test GET /api/v1/auth/users
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/users", nil)
+	listW := httptest.NewRecorder()
+	router.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for list users, got %d", listW.Code)
+	}
+
+	var users []AuthUserResponse
+	if err := json.Unmarshal(listW.Body.Bytes(), &users); err != nil {
+		t.Fatalf("failed to parse users json: %v", err)
+	}
+	if len(users) != 1 {
+		t.Fatalf("expected 1 user, got %d", len(users))
+	}
+	// No upload yet: no image URL, the console draws initials, nothing points at a third party.
+	if users[0].AvatarURL != "" {
+		t.Errorf("expected no AvatarURL without an upload, got %q", users[0].AvatarURL)
+	}
+
+	// 2. Test POST /api/v1/auth/users (create new user)
+	createBody, _ := json.Marshal(map[string]string{
+		"name":  "Budi Santoso",
+		"email": "budi@goploy.local",
+		"role":  "member",
+	})
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/users", bytes.NewReader(createBody))
+	createReq.Header.Set("Content-Type", "application/json")
+	createW := httptest.NewRecorder()
+	router.ServeHTTP(createW, createReq)
+	if createW.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for user creation, got %d: %s", createW.Code, createW.Body.String())
+	}
+
+	var createdUser AuthUserResponse
+	if err := json.Unmarshal(createW.Body.Bytes(), &createdUser); err != nil {
+		t.Fatalf("failed to decode created user: %v", err)
+	}
+	if createdUser.Role != "member" || createdUser.Email != "budi@goploy.local" {
+		t.Errorf("unexpected created user: %+v", createdUser)
+	}
+
+	// 3. Test PUT /api/v1/auth/users/{id}/role (update user role)
+	updateRoleBody, _ := json.Marshal(map[string]string{
+		"role": "admin",
+	})
+	updateReq := httptest.NewRequest(http.MethodPut, "/api/v1/auth/users/"+createdUser.ID+"/role", bytes.NewReader(updateRoleBody))
+	updateReq.Header.Set("Content-Type", "application/json")
+	updateW := httptest.NewRecorder()
+	router.ServeHTTP(updateW, updateReq)
+	if updateW.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for update role, got %d: %s", updateW.Code, updateW.Body.String())
+	}
+
+	// 4. Test DELETE /api/v1/auth/users/{id}
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/auth/users/"+createdUser.ID, nil)
+	delW := httptest.NewRecorder()
+	router.ServeHTTP(delW, delReq)
+	if delW.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for delete user, got %d: %s", delW.Code, delW.Body.String())
+	}
+
+	// 5. Test idempotent DELETE on non-existent or already deleted user
+	delReq2 := httptest.NewRequest(http.MethodDelete, "/api/v1/auth/users/non-existent-user-123", nil)
+	delW2 := httptest.NewRecorder()
+	router.ServeHTTP(delW2, delReq2)
+	if delW2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for idempotent delete on non-existent user, got %d: %s", delW2.Code, delW2.Body.String())
+	}
+}
+
+func TestAuthRateLimit(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	if err := store.SeedDefaultAdmin(context.Background(), db, "target@goploy.local", "correct-pwd"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(db, bus, "test-secret")
+	router := NewRouter(db, orch)
+
+	loginPayload, _ := json.Marshal(LoginRequest{
+		Email:    "target@goploy.local",
+		Password: "wrong-password",
+	})
+
+	// Trigger 10 failed login attempts
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "192.168.10.55:12345"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401 Unauthorized, got %d", i+1, w.Code)
+		}
+	}
+
+	// 11th attempt should trigger 429 Too Many Requests
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginPayload))
+	blockedReq.Header.Set("Content-Type", "application/json")
+	blockedReq.RemoteAddr = "192.168.10.55:12345"
+	blockedW := httptest.NewRecorder()
+	router.ServeHTTP(blockedW, blockedReq)
+
+	if blockedW.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests, got %d: %s", blockedW.Code, blockedW.Body.String())
+	}
+
+	// Another IP should not be blocked
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginPayload))
+	otherIPReq.Header.Set("Content-Type", "application/json")
+	otherIPReq.RemoteAddr = "192.168.10.56:12345"
+	otherIPW := httptest.NewRecorder()
+	router.ServeHTTP(otherIPW, otherIPReq)
+
+	if otherIPW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for distinct IP, got %d", otherIPW.Code)
+	}
+
+	// Reset for test cleanup
+	globalLoginTracker.reset("192.168.10.55:target@goploy.local")
+	globalLoginTracker.reset("192.168.10.56:target@goploy.local")
+	globalIPLoginTracker.reset("ip:192.168.10.55")
+	globalIPLoginTracker.reset("ip:192.168.10.56")
+}
+
+func TestAuthRateLimit_PerAccountDoesNotLockOutOtherAccountOnSameIP(t *testing.T) {
+	dbConn, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer dbConn.Close()
+
+	if err := store.Migrate(dbConn); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if err := store.SeedDefaultAdmin(context.Background(), dbConn, "admin@goploy.local", "admin-secret-123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(dbConn, bus, "test-secret")
+	router := NewRouter(dbConn, orch)
+
+	sharedIP := "198.51.100.77"
+	t.Cleanup(func() {
+		globalLoginTracker.reset(sharedIP + ":member@goploy.local")
+		globalLoginTracker.reset(sharedIP + ":admin@goploy.local")
+		globalIPLoginTracker.reset("ip:" + sharedIP)
+	})
+
+	// 10 failed attempts on member@goploy.local from sharedIP
+	for i := 0; i < 10; i++ {
+		payload, _ := json.Marshal(LoginRequest{
+			Email:    "member@goploy.local",
+			Password: "wrong-password",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = sharedIP + ":54321"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401 Unauthorized, got %d", i+1, w.Code)
+		}
+	}
+
+	// 11th attempt on member@goploy.local from sharedIP must be locked out (429)
+	memberPayload, _ := json.Marshal(LoginRequest{
+		Email:    "member@goploy.local",
+		Password: "wrong-password",
+	})
+	reqMember := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(memberPayload))
+	reqMember.Header.Set("Content-Type", "application/json")
+	reqMember.RemoteAddr = sharedIP + ":54321"
+	wMember := httptest.NewRecorder()
+	router.ServeHTTP(wMember, reqMember)
+	if wMember.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for locked-out member account, got %d", wMember.Code)
+	}
+
+	// admin@goploy.local from the SAME IP must still be able to log in with valid credentials
+	adminPayload, _ := json.Marshal(LoginRequest{
+		Email:    "admin@goploy.local",
+		Password: "admin-secret-123",
+	})
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(adminPayload))
+	reqAdmin.Header.Set("Content-Type", "application/json")
+	reqAdmin.RemoteAddr = sharedIP + ":54321"
+	wAdmin := httptest.NewRecorder()
+	router.ServeHTTP(wAdmin, reqAdmin)
+	if wAdmin.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for admin from same IP, got %d: %s", wAdmin.Code, wAdmin.Body.String())
+	}
+}
+
+func TestAuthRateLimit_IPWideSpray(t *testing.T) {
+	dbConn, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer dbConn.Close()
+
+	if err := store.Migrate(dbConn); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(dbConn, bus, "test-secret")
+	router := NewRouter(dbConn, orch)
+
+	sprayIP := "198.51.100.99"
+	t.Cleanup(func() {
+		globalIPLoginTracker.reset("ip:" + sprayIP)
+	})
+
+	// 50 attempts across different emails from the same IP
+	for i := 0; i < 50; i++ {
+		email := "user" + string(rune('a'+(i%26))) + string(rune('0'+(i/26))) + "@goploy.local"
+		payload, _ := json.Marshal(LoginRequest{
+			Email:    email,
+			Password: "wrong-password",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = sprayIP + ":54321"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401 Unauthorized, got %d", i+1, w.Code)
+		}
+	}
+
+	// 51st attempt with yet another email from sprayIP should be blocked (429)
+	sprayPayload, _ := json.Marshal(LoginRequest{
+		Email:    "newuser@goploy.local",
+		Password: "password",
+	})
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(sprayPayload))
+	blockedReq.Header.Set("Content-Type", "application/json")
+	blockedReq.RemoteAddr = sprayIP + ":54321"
+	blockedW := httptest.NewRecorder()
+	router.ServeHTTP(blockedW, blockedReq)
+
+	if blockedW.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests for spray IP, got %d", blockedW.Code)
+	}
+}
+
+func TestAcceptInviteStrictValidation(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(db, bus, "test-secret")
+	router := NewRouter(db, orch)
+
+	// 1. Accept invite when no user_invites setting exists -> 400 Bad Request
+	body1, _ := json.Marshal(AcceptInvitePayload{
+		Token:    "random-token-123",
+		Email:    "newuser@goploy.local",
+		Name:     "New User",
+		Password: "password123456",
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/accept", bytes.NewReader(body1))
+	req1.Header.Set("Content-Type", "application/json")
+	w1 := httptest.NewRecorder()
+	router.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing invites setting, got %d", w1.Code)
+	}
+
+	// 2. Set user_invites with a valid invite
+	invites := []map[string]any{
+		{
+			"token":     "valid-invite-token-abc",
+			"email":     "invited@goploy.local",
+			"role":      "member",
+			"expiresAt": "2099-01-01T00:00:00Z",
+		},
+	}
+	invBytes, _ := json.Marshal(invites)
+	_, _ = db.Exec("INSERT INTO cluster_settings (key, value) VALUES (?, ?)", "user_invites", string(invBytes))
+
+	// 3. Attempt with wrong token -> 400
+	bodyWrongTok, _ := json.Marshal(AcceptInvitePayload{
+		Token:    "wrong-token",
+		Email:    "invited@goploy.local",
+		Name:     "Invited User",
+		Password: "password123456",
+	})
+	reqWrongTok := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/accept", bytes.NewReader(bodyWrongTok))
+	reqWrongTok.Header.Set("Content-Type", "application/json")
+	wWrongTok := httptest.NewRecorder()
+	router.ServeHTTP(wWrongTok, reqWrongTok)
+	if wWrongTok.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong token, got %d", wWrongTok.Code)
+	}
+
+	// 4. Attempt with valid token but mismatched email -> 400
+	bodyWrongEmail, _ := json.Marshal(AcceptInvitePayload{
+		Token:    "valid-invite-token-abc",
+		Email:    "attacker@goploy.local",
+		Name:     "Attacker",
+		Password: "password123456",
+	})
+	reqWrongEmail := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/accept", bytes.NewReader(bodyWrongEmail))
+	reqWrongEmail.Header.Set("Content-Type", "application/json")
+	wWrongEmail := httptest.NewRecorder()
+	router.ServeHTTP(wWrongEmail, reqWrongEmail)
+	if wWrongEmail.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched email, got %d", wWrongEmail.Code)
+	}
+
+	// 5. Attempt with valid token and email, client specifies role admin -> role must remain member from invite record
+	bodyGood, _ := json.Marshal(AcceptInvitePayload{
+		Token:    "valid-invite-token-abc",
+		Email:    "invited@goploy.local",
+		Name:     "Valid Member",
+		Password: "password123456",
+		Role:     "admin", // client tries to elevate to admin
+	})
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/accept", bytes.NewReader(bodyGood))
+	reqGood.Header.Set("Content-Type", "application/json")
+	wGood := httptest.NewRecorder()
+	router.ServeHTTP(wGood, reqGood)
+	if wGood.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid invite acceptance, got %d: %s", wGood.Code, wGood.Body.String())
+	}
+
+	var resp LoginResponse
+	_ = json.Unmarshal(wGood.Body.Bytes(), &resp)
+	if resp.User.Role != "member" {
+		t.Errorf("expected member role enforced from invite record, got %s", resp.User.Role)
+	}
+
+	// 6. Token should now be consumed (redeemed) -> second attempt fails with 400
+	wReused := httptest.NewRecorder()
+	reqReused := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/accept", bytes.NewReader(bodyGood))
+	reqReused.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(wReused, reqReused)
+	if wReused.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for already redeemed invite token, got %d", wReused.Code)
+	}
+}
+
+func TestProfileUpdateScopedToAuthenticatedUser(t *testing.T) {
+	sqlDB, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer sqlDB.Close()
+
+	if err := store.Migrate(sqlDB); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	// Seed admin
+	if err := store.SeedDefaultAdmin(context.Background(), sqlDB, "admin@goploy.local", "secret123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(sqlDB, bus, "test-secret")
+	router := NewRouter(sqlDB, orch)
+
+	// Create member user
+	memberUser, err := orch.Queries().CreateUser(context.Background(), db.CreateUserParams{
+		ID:           "usr-member-456",
+		Name:         "Original Member",
+		Email:        "member@goploy.local",
+		PasswordHash: "hashed",
+		Role:         "member",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	// Register session for member user
+	memberToken := "token-member-456"
+	orch.RegisterUserSession(memberToken, memberUser)
+
+	// Member updates profile
+	updateBody, _ := json.Marshal(UpdateProfileRequest{
+		Name:  "Updated Member Name",
+		Email: "newmemberemail@goploy.local",
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/auth/profile", bytes.NewReader(updateBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+memberToken)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for member profile update, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify member was updated
+	updatedMember, err := orch.Queries().GetUserByID(context.Background(), memberUser.ID)
+	if err != nil || updatedMember.Name != "Updated Member Name" {
+		t.Errorf("expected member name to be updated, got: %+v", updatedMember)
+	}
+
+	// Verify admin was NOT touched
+	adminUser, err := orch.Queries().GetUserByEmail(context.Background(), "admin@goploy.local")
+	if err != nil || adminUser.Name == "Updated Member Name" {
+		t.Errorf("admin user should not have been updated! got: %+v", adminUser)
+	}
+}
+
+func TestTOTP2FALifecycle(t *testing.T) {
+	dbConn, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer dbConn.Close()
+	if err := store.Migrate(dbConn); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if err := store.SeedDefaultAdmin(context.Background(), dbConn, "totp-admin@goploy.local", "totp-secret-pass"); err != nil {
+		t.Fatalf("SeedDefaultAdmin failed: %v", err)
+	}
+
+	bus := events.NewBus()
+	orch := orchestrator.New(dbConn, bus, "test-secret")
+	router := NewRouter(dbConn, orch)
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var r *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		} else {
+			r = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "198.51.100.88:44321"
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	t.Cleanup(func() {
+		globalLoginTracker.reset("198.51.100.88:totp-admin@goploy.local")
+		globalIPLoginTracker.reset("ip:198.51.100.88")
+	})
+
+	// 1. Login before 2FA is enabled
+	wLogin := doReq(http.MethodPost, "/api/v1/auth/login", "", LoginRequest{
+		Email:    "totp-admin@goploy.local",
+		Password: "totp-secret-pass",
+	})
+	if wLogin.Code != http.StatusOK {
+		t.Fatalf("initial login failed: %d %s", wLogin.Code, wLogin.Body.String())
+	}
+	var loginResp LoginResponse
+	_ = json.Unmarshal(wLogin.Body.Bytes(), &loginResp)
+	token := loginResp.Token
+
+	// 2. Bare {"enabled": true} without setup or code -> 400
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": true}); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bare enable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 3. Call POST /api/v1/auth/2fa/setup
+	wSetup := doReq(http.MethodPost, "/api/v1/auth/2fa/setup", token, nil)
+	if wSetup.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 2fa setup, got %d: %s", wSetup.Code, wSetup.Body.String())
+	}
+	var setupResp struct {
+		Secret     string `json:"secret"`
+		OTPAuthURL string `json:"otpauthUrl"`
+	}
+	_ = json.Unmarshal(wSetup.Body.Bytes(), &setupResp)
+	if setupResp.Secret == "" || !strings.HasPrefix(setupResp.OTPAuthURL, "otpauth://totp/GoPloy:totp-admin@goploy.local?secret=") {
+		t.Fatalf("unexpected setup response: %+v", setupResp)
+	}
+
+	// 4. Enable with invalid TOTP code -> 400
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": true, "code": "000000"}); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid code on enable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 5. Enable with valid TOTP code -> 200
+	validCode, err := security.GenerateTOTPCode(setupResp.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode failed: %v", err)
+	}
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": true, "code": validCode}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid code on enable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 6. Login without TOTP code -> 200 with requiresTwoFactor=true and NO token or cookie
+	wChallenge := doReq(http.MethodPost, "/api/v1/auth/login", "", LoginRequest{
+		Email:    "totp-admin@goploy.local",
+		Password: "totp-secret-pass",
+	})
+	if wChallenge.Code != http.StatusOK {
+		t.Fatalf("expected 200 challenge, got %d: %s", wChallenge.Code, wChallenge.Body.String())
+	}
+	var challengeBody map[string]any
+	_ = json.Unmarshal(wChallenge.Body.Bytes(), &challengeBody)
+	if challengeBody["requiresTwoFactor"] != true {
+		t.Fatalf("expected requiresTwoFactor=true, got %+v", challengeBody)
+	}
+	if _, hasToken := challengeBody["token"]; hasToken {
+		t.Fatalf("challenge response must NOT include a session token: %+v", challengeBody)
+	}
+	if len(wChallenge.Result().Cookies()) > 0 {
+		t.Fatalf("challenge response must NOT set session cookie")
+	}
+
+	// 7. Login with wrong TOTP code -> 401
+	wBadCode := doReq(http.MethodPost, "/api/v1/auth/login", "", LoginRequest{
+		Email:    "totp-admin@goploy.local",
+		Password: "totp-secret-pass",
+		TOTPCode: "000000",
+	})
+	if wBadCode.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong TOTP code, got %d: %s", wBadCode.Code, wBadCode.Body.String())
+	}
+
+	// 8. Login with valid TOTP code -> 200 with token and cookie
+	validCodeNow, _ := security.GenerateTOTPCode(setupResp.Secret, time.Now())
+	wGoodCode := doReq(http.MethodPost, "/api/v1/auth/login", "", LoginRequest{
+		Email:    "totp-admin@goploy.local",
+		Password: "totp-secret-pass",
+		TOTPCode: validCodeNow,
+	})
+	if wGoodCode.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid TOTP login, got %d: %s", wGoodCode.Code, wGoodCode.Body.String())
+	}
+	var loginAfter2FA LoginResponse
+	_ = json.Unmarshal(wGoodCode.Body.Bytes(), &loginAfter2FA)
+	if loginAfter2FA.Token == "" || !loginAfter2FA.User.TwoFactorEnabled {
+		t.Fatalf("expected token and twoFactorEnabled=true, got %+v", loginAfter2FA)
+	}
+
+	// 9. Disable without verification -> 400
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": false}); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bare disable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 10. Disable with wrong password -> 400
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": false, "password": "wrong"}); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong password disable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 11. Disable with valid password -> 200
+	if w := doReq(http.MethodPut, "/api/v1/auth/2fa", token, map[string]any{"enabled": false, "password": "totp-secret-pass"}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid password disable, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 12. Login succeeds again without TOTP code
+	wPlain := doReq(http.MethodPost, "/api/v1/auth/login", "", LoginRequest{
+		Email:    "totp-admin@goploy.local",
+		Password: "totp-secret-pass",
+	})
+	if wPlain.Code != http.StatusOK {
+		t.Fatalf("expected 200 after 2FA disabled, got %d", wPlain.Code)
+	}
+	var plainResp LoginResponse
+	_ = json.Unmarshal(wPlain.Body.Bytes(), &plainResp)
+	if plainResp.Token == "" || plainResp.User.TwoFactorEnabled {
+		t.Fatalf("expected token and twoFactorEnabled=false, got %+v", plainResp)
+	}
+}

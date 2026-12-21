@@ -1,0 +1,37 @@
+---
+title: "Removing GoPloy"
+description: "Remove an agent node from the console, or uninstall GoPloy from a master or agent machine."
+---
+
+## Remove an agent node from the console
+
+Open **Nodes**, choose the node and select **Remove**. You pick what happens to the machine:
+
+| Option | What it does |
+| :--- | :--- |
+| **Remove node and clean up the machine** | The agent stops and removes the deployed service containers, then the GoPloy agent and Traefik. Service volumes and data stay on disk unless you tick **Also delete service volumes and GoPloy data**. |
+| **Detach only** | Removes the node (and its service records) from the cluster. Containers keep running on the machine but are no longer managed. |
+
+Cleaning up needs the agent to be online. If the node is offline the console only offers **Detach**, and shows the command to run on the machine. Removing a node revokes its certificate immediately.
+
+The master node cannot be removed from the console.
+
+## Uninstall from the machine
+
+Works on a master or an agent node (detected automatically) and does not need the console:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh | sudo bash -s -- --uninstall
+```
+
+By default it removes containers, images, the Docker network and generated routes, and **keeps your data**: `/opt/goploy/data`, `/opt/goploy/.env`, TLS certificates and service volumes. Running the installer again restores the node. The recorded channel (`/opt/goploy/channel`) is kept too, so the reinstall has to use the same one: the installer refuses to put a stable node back as nightly or the reverse unless you uninstall with `--purge`.
+
+| Flag | Effect |
+| :--- | :--- |
+| `--purge` | Also deletes `/opt/goploy`, `/etc/goploy/traefik` (including TLS certificates) and the volumes used by deployed services. On a master this deletes the database and the CA, which cannot be recovered. Take a snapshot backup first. |
+| `--dry-run` | Shows what would be removed without changing anything. |
+| `--yes` | Skips the typed confirmation (required when there is no terminal). |
+
+### Uninstalling a master
+
+Agent nodes enrolled to the master keep running but can no longer connect. Remove them from the console first, or run the uninstaller on each agent node.

@@ -1,0 +1,83 @@
+---
+title: "Upgrading"
+description: "Update the master and agents, and what to do before and after."
+---
+
+A node runs one of two channels, chosen at install time and kept afterwards:
+
+- **Stable** (the installer default) runs the images published for a release tag. `--version vX.Y.Z` pins one.
+- **Nightly** (`--nightly`) builds `main` on the node, so it follows every commit.
+
+The installer refuses to move an installed node to the other channel; the console moves the whole cluster, see [Switch channel](#switch-channel). Take a [snapshot](/guides/backups) before every update and read the [release notes](https://github.com/ptkrisnaanggara/goploy/releases) or the [commit history](https://github.com/ptkrisnaanggara/goploy/commits/main) for changes that affect you.
+
+**Update Platform** in the console works on both channels. A nightly node builds the latest commit on `main`. A stable node pulls the images of the latest release, recreates its containers in the same order and checks each one, and puts the previous release back if one does not come up.
+
+<Note>
+  A stable node on a release from before this existed cannot take the update from the console: its updater only knows how to build from git. Update it once by hand: set the new tag on the GoPloy image lines of `/opt/goploy/docker-compose.yml` and `version=` in `/opt/goploy/channel`, then run `docker compose pull && docker compose up -d` there. From then on the console can update it.
+</Note>
+
+## Before you update
+
+1. Create a snapshot under **Settings → Backups** and confirm it uploaded.
+2. Copy `/opt/goploy/.env` somewhere safe.
+3. Note which nodes are online. A node that is offline during an update has to be updated separately.
+
+## Update from the console
+
+Open **Settings → Overview** and choose **Update Platform**. **Whole cluster** updates GoPloy itself, with the checks described below; **Traefik ingress** restarts the ingress container on every node, keeping certificates and routes. A single node can also be updated from its card in **Nodes**.
+
+Running application containers keep serving while the master restarts.
+
+### Running deployments
+
+An update restarts the agent, Traefik or the master, which would cut a build or deploy in half. While any deployment is queued, building or deploying, the update is refused and lists them. Wait for them to finish, or confirm **Update anyway**.
+
+A stopping agent also waits up to five minutes for running deployments to finish (`GOPLOY_SHUTDOWN_GRACE`). That needs `stop_grace_period: 6m` on the `goploy-agent` service, which new installs have; on an existing node add it to `/opt/goploy/docker-compose.yml`. If a deployment is interrupted anyway, the master marks it live or failed within seconds of the agent coming back.
+
+## Switch channel
+
+The cluster runs one channel and every node moves together. In **Settings → Overview → Update Platform**, pick the other channel under **Channel**.
+
+- **Stable to nightly** asks you to confirm first. Nightly follows every commit on `main` and migrates the database forward, so the way back stays closed until a stable release catches up. Each node clones the source if it has none and builds `main`.
+- **Nightly to stable** is refused unless the latest release carries a database schema and an agent protocol at least as new as the ones the cluster runs now. Otherwise an older program would open newer data. The console says which of the two is behind. Wait for the next release, or restore a snapshot taken before the cluster left stable, which loses everything written since.
+- The move takes a snapshot first, labelled with the channel and build it was taken on, and does not start if the snapshot fails. Every node checks itself before anything is touched, then agents move one at a time and the master last, each checked like an update and restored to its previous channel if it does not come up.
+- Every node has to be online: a node that was away would be left on the old channel, so the move does not start until it is back or removed. A node only takes a channel change when the console asks for it.
+
+The refusal is based on the database schema (the newest migration) and the agent protocol version, which the build carries, so it does not depend on version numbers.
+
+## Update the whole cluster
+
+In the console open **Settings → Update Platform** and keep **Whole cluster** selected. GoPloy reads the latest commit on `main` (the latest release on a stable cluster), takes a database snapshot and updates one node at a time, agents first and the master last. On each node the new version is built while the old one keeps running, then the services are restarted in order and checked: the server must answer its health check, and the agent must reach the master again on the new build.
+
+Before anything starts, every selected node is checked: Docker and Compose answer, the build cache can be read, there is about 3 GB free, and the node can reach what it updates from: the git checkout and `origin` on nightly, `ghcr.io` on stable. If any node fails, nothing is touched and the dialog names the node and the reason.
+
+If a node fails a check, GoPloy puts that node's previous containers and source back and stops; the nodes after it are not touched and the dialog says what failed and shows the last lines of that node's updater log, so you do not need a shell on the node to see why. A node that is offline is skipped and listed. A rollback restores containers, not the database: the snapshot id is shown for that case.
+
+To try it on one node first, tick it under **Only these nodes**, or press the update button on its card in **Nodes**; the rest of the cluster is left alone. A node that shows **behind master** has a button for exactly that.
+
+## Update a nightly install from the machine
+
+On the master:
+
+```bash
+cd /opt/goploy/src && git fetch origin && git reset --hard origin/main
+cd /opt/goploy && docker compose build \
+  --build-arg GOPLOY_COMMIT=$(git -C src rev-parse HEAD) \
+  --build-arg GOPLOY_CHANNEL=nightly \
+  --build-arg GOPLOY_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker compose up -d
+```
+
+`git reset --hard` discards local edits inside `/opt/goploy/src`. Your data, `.env` and certificates live outside it.
+
+## Moving from an installation that predates mutual TLS
+
+The master's own agent enrolls itself on the first start after the update: the server writes the CA certificate and a token to the bootstrap directory, and the agent picks them up. Expect one or two agent restarts while the two start in order.
+
+Existing agents have no certificate. In the console open **Nodes → Add Node**, copy the new install command and run it on each agent node. It carries a fresh token and the CA fingerprint.
+
+## After you update
+
+- Open **Nodes** and check every node is **Online**.
+- Check that services that were healthy are healthy again. Services marked unhealthy while a node was offline recover on the next heartbeat.
+- If something is wrong, see [Troubleshooting](/guides/troubleshooting).

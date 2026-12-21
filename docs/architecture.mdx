@@ -1,0 +1,136 @@
+---
+title: "Architecture"
+description: "How the master, agents and Traefik routing fit together."
+---
+
+## Architectural Overview
+
+GoPloy splits into a **master** (`goploy-server`) and an **agent** on every node, including the master itself.
+
+```mermaid
+flowchart TD
+    Browser["Operator Browser"]
+
+    subgraph Master["Master Node"]
+        Edge["Traefik Ingress<br/>:80 / :443"]
+        Console["goploy-console<br/>Next.js :3000"]
+        Server["goploy-server<br/>REST :8080<br/>gRPC :50051"]
+        DB[("SQLite WAL")]
+        LocalAgent["goploy-agent"]
+        LocalDocker["Docker Engine"]
+        LocalRoutes["/etc/goploy/traefik/dynamic"]
+        LocalApps["Workload Containers"]
+    end
+
+    subgraph Worker["Agent Node"]
+        WorkerEdge["Traefik Ingress"]
+        WorkerAgent["goploy-agent"]
+        WorkerDocker["Docker Engine"]
+        WorkerRoutes["/etc/goploy/traefik/dynamic"]
+        WorkerApps["App Containers"]
+    end
+
+    Browser -->|"HTTPS"| Edge
+    Edge -->|"console"| Console
+    Edge -->|"deployed apps"| LocalApps
+    Console -->|"/api/v1 proxy"| Server
+    Server <--> DB
+    Server <-->|"outbound gRPC"| LocalAgent
+    Server <-->|"outbound gRPC"| WorkerAgent
+    LocalAgent --> LocalDocker
+    LocalAgent --> LocalRoutes
+    LocalDocker --> LocalApps
+    Edge -.->|"file watch"| LocalRoutes
+    WorkerAgent --> WorkerDocker
+    WorkerAgent --> WorkerRoutes
+    WorkerDocker --> WorkerApps
+    WorkerEdge -.->|"file watch"| WorkerRoutes
+    WorkerEdge -->|"deployed apps"| WorkerApps
+```
+
+---
+
+## Core Components
+
+### 1. Master (`goploy-server`)
+Written in **Go**, `goploy-server` holds all platform state:
+- **REST API (`:8080`)**: Used by the console and by API clients to manage projects, services, deployments, nodes, users and audit logs.
+- **gRPC Server (`:50051`)**: Holds the persistent bidirectional streams agents dial in on. Connections use **mutual TLS**: the server presents a certificate from its internal CA and requires a node certificate on every call except enrollment (see [Agent security](#agent-security)).
+- **Embedded Database (SQLite WAL)**: Stores all metadata with no external database to operate. WAL mode allows concurrent reads alongside writes.
+- **Scheduler**: Places each deployment on the node chosen for the service and tracks its state through the deploy pipeline.
+
+### 2. Agent (`goploy-agent`)
+A standalone **Go** daemon on every managed node:
+- **Outbound-Only gRPC Connection**: The agent initiates all network connections out to the master server. This eliminates the need to expose inbound management ports on agent nodes or manage shared SSH keys.
+- **Docker Engine Manager**: Communicates directly with the local Docker daemon over the UNIX socket (`/var/run/docker.sock`) to pull images, build containers, and verify health checks.
+- **Traefik Dynamic Provider**: Writes routing configurations directly to the local `/etc/goploy/traefik/dynamic` directory.
+
+### 3. Operator Console (`goploy-console`)
+A modern web application built with **Next.js 16**, **React 19**, **Tailwind CSS**, and **Base UI / shadcn**:
+- **API proxy**: Next.js API routes (`/api/v1/[...path]`) proxy browser requests to `goploy-server`, so the browser only talks to the console origin.
+- **Live metrics**: Node CPU, RAM, disk and network metrics, container states and deployment progress, streamed from the server.
+
+---
+
+## Agent security
+
+Agent connections use mutual TLS (TLS 1.3) with a certificate authority that lives on the master.
+
+- **Internal CA.** The master creates an ECDSA CA on first start. The CA key is stored encrypted in the database and is included in backups.
+- **Enrollment.** The console install command carries a single-use token (valid for one hour) and the CA fingerprint. The agent connects, checks the server certificate against that fingerprint, sends a certificate request and receives a node certificate. The `Enroll` call is the only one that needs no client certificate, and it is rate limited.
+- **Identity.** The master assigns the node identity itself (`spiffe://goploy/node/<id>`); whatever the request asks for is ignored. Agents can call only the agent service.
+- **Renewal.** Node certificates last 90 days and renew automatically after two thirds of their lifetime.
+- **Revocation.** Removing a node in the console invalidates its certificate immediately and closes its open stream.
+- **Master agent.** The agent on the master enrolls itself from a bootstrap directory that the server fills with a master-bound token and the CA certificate. No manual step is needed, including after an upgrade.
+
+---
+
+## gRPC Communication Protocol
+
+Communication between `goploy-server` and `goploy-agent` relies on gRPC services defined in `api/proto/goploy/v1`. Besides `Enroll` and `RenewCertificate` (certificates), there are two bidirectional streams:
+
+1. **`StreamTasks`**:
+   - The master dispatches deployment, restart, cancel, and rollback tasks to the agent.
+   - The agent continuously streams back step-by-step build events, container logs, and execution status.
+2. **`StreamTelemetry`**:
+   - The agent periodically streams CPU utilization, RAM usage, disk I/O metrics, network rx/tx throughput, and active container inventories to the master.
+   - The master records the time of the last heartbeat for each node; the console shows it as "last heartbeat". Round-trip latency is not measured.
+
+---
+
+## Deployment Lifecycle
+
+A deployment starts as a preview container next to the running one. Traffic only switches after the health check passes; if it fails, the previous release keeps serving:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Operator as Operator
+    participant Console as GoPloy Console
+    participant Server as goploy-server
+    participant DB as SQLite DB
+    participant Agent as goploy-agent
+    participant Docker as Docker Daemon
+    participant Traefik as Traefik Ingress
+
+    Operator->>Console: Click Deploy Service
+    Console->>Server: POST /api/v1/services/{id}/deploy
+    Server->>DB: Record deployment (status: QUEUED)
+    Server->>Agent: Send DeployRequest via StreamTasks
+    Agent->>Agent: Clone Git repo or pull Docker image
+    Agent->>Docker: Build container image
+    Agent->>Docker: Launch preview container
+    Agent->>Traefik: Write preview route to /etc/goploy/traefik/dynamic
+    Agent->>Docker: Execute health checks
+    alt Health Check Passes
+        Agent->>Traefik: Update canonical route
+        Agent->>Docker: Stop and prune previous version containers
+        Agent->>Server: Report deployment status: LIVE
+    else Health Check Fails
+        Agent->>Docker: Terminate preview container
+        Agent->>Server: Report deployment status: FAILED
+        Server->>Agent: Roll back to last healthy deployment
+    end
+    Server->>DB: Update deployment record
+    Server->>Console: Stream final state to UI
+```

@@ -1,0 +1,52 @@
+services:
+  traefik:
+    image: traefik:v3.8.3
+    container_name: goploy-traefik
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /etc/goploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - /etc/goploy/traefik/dynamic:/etc/traefik/dynamic
+      - /etc/goploy/traefik/acme.json:/acme.json
+    environment:
+      - GOPLOY_ACME_EMAIL=${GOPLOY_ACME_EMAIL:-admin@goploy.local}
+      - TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL=${GOPLOY_ACME_EMAIL:-admin@goploy.local}
+    networks:
+      - goploy-network
+
+  agent:
+    build:
+      context: ..
+      dockerfile: agent/Dockerfile
+    image: goploy-agent:local
+    container_name: goploy-agent
+    stop_grace_period: 6m
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/os-release:/etc/os-release:ro
+      - /etc/goploy/traefik/dynamic:/etc/goploy/traefik/dynamic
+      - ../data/agent:/data
+      - /proc/sysrq-trigger:/host-sysrq-trigger
+    environment:
+      - GOPLOY_SERVER_ADDR=${GOPLOY_SERVER_ADDR:-${GOPLOY_MASTER_URL:-goploy-server:50051}}
+      - GOPLOY_MASTER_URL=${GOPLOY_MASTER_URL:-${GOPLOY_SERVER_ADDR:-goploy-server:50051}}
+      - GOPLOY_ENROLL_TOKEN=${GOPLOY_ENROLL_TOKEN:-${GOPLOY_AGENT_TOKEN:?copy the install command from the console}}
+      - GOPLOY_CA_FINGERPRINT=${GOPLOY_CA_FINGERPRINT:?copy the install command from the console}
+      - GOPLOY_NODE_NAME=${GOPLOY_NODE_NAME:-}
+      - GOPLOY_NODE_ROLE=${GOPLOY_NODE_ROLE:-worker}
+      - GOPLOY_PUBLIC_IP=${GOPLOY_PUBLIC_IP:-}
+      - GOPLOY_IP_ADDRESS=${GOPLOY_IP_ADDRESS:-${GOPLOY_PRIVATE_IP:-127.0.0.1}}
+      - GOPLOY_STATE_FILE=/data/agent.json
+      - GOPLOY_METRICS_INTERVAL=${GOPLOY_METRICS_INTERVAL:-3s}
+      - GOPLOY_TRAEFIK_DYNAMIC_DIR=/etc/goploy/traefik/dynamic
+    networks:
+      - goploy-network
+
+networks:
+  goploy-network:
+    name: goploy-network
+    external: true

@@ -1,0 +1,165 @@
+syntax = "proto3";
+
+package goploy.v1;
+
+option go_package = "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1;goployv1";
+
+import "goploy/v1/deployment.proto";
+import "goploy/v1/container.proto";
+
+service AgentService {
+  // Enroll is the only RPC served without a client certificate. It trades a
+  // one-time enrollment token and a CSR for a node certificate.
+  rpc Enroll (EnrollRequest) returns (CertificateResponse);
+  rpc RenewCertificate (RenewCertificateRequest) returns (CertificateResponse);
+  rpc RegisterNode (RegisterNodeRequest) returns (RegisterNodeResponse);
+  rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
+  rpc StreamTasks (stream AgentTaskResult) returns (stream MasterTask);
+}
+
+message EnrollRequest {
+  string token = 1;
+  string csr_pem = 2;
+  string name = 3;
+  string ip_address = 4;
+  string public_ip = 5;
+  string role = 6;
+}
+
+message RenewCertificateRequest {
+  string csr_pem = 1;
+}
+
+message CertificateResponse {
+  string node_id = 1;
+  string cert_pem = 2;
+  string ca_pem = 3;
+  int64 not_after = 4;
+}
+
+message RegisterNodeRequest {
+  reserved 12;
+  reserved "enroll_token";
+  string node_id = 1;
+  string name = 2;
+  string ip_address = 3;
+  string public_ip = 4;
+  string role = 5;
+  int32 cpu_total_cores = 6;
+  int64 memory_total_mb = 7;
+  double disk_total_gb = 8;
+  string docker_version = 9;
+  string os = 10;
+  string kernel_version = 11;
+  // Ingress state of the node: "active", "disabled" (worker installed with --no-traefik) or "degraded".
+  string ingress_status = 13;
+}
+
+message RegisterNodeResponse {
+  reserved 4;
+  reserved "auth_token";
+  string node_id = 1;
+  string status = 2;
+  string registered_at = 3;
+}
+
+message ContainerTelemetry {
+  string container_id = 1;
+  string name = 2;
+  string service_id = 3;
+  string service_slug = 4;
+  double cpu_percent = 5;
+  int64 memory_used_mb = 6;
+  int64 memory_limit_mb = 7;
+  double network_rx_kbps = 8;
+  double network_tx_kbps = 9;
+  int64 disk_read_bytes = 10;
+  int64 disk_write_bytes = 11;
+  // Docker state: running, restarting, ... Empty from agents that do not report it.
+  string state = 12;
+  // Docker health status: healthy, unhealthy, starting, or empty without a health check.
+  string health = 13;
+  // From Docker inspect, empty or zero from agents that do not report them. exit_code and
+  // finished_at describe the last exit and are only set once the container has exited at least once.
+  int32 restart_count = 14;
+  int32 exit_code = 15;
+  // RFC 3339.
+  string started_at = 16;
+  string finished_at = 17;
+  // Docker's own flag for the last exit; exit code 137 alone does not mean the kernel ran out of memory.
+  bool oom_killed = 18;
+}
+
+message HeartbeatRequest {
+  string node_id = 1;
+  double cpu_percent = 2;
+  int64 memory_used_mb = 3;
+  double disk_used_gb = 4;
+  double network_rx_kbps = 5;
+  double network_tx_kbps = 6;
+  int64 uptime_seconds = 7;
+  int64 timestamp = 8;
+  repeated ContainerTelemetry containers = 9;
+  string ingress_status = 10;
+  // True once the agent reports deployment state below, so the master can tell an
+  // agent with nothing running from an older agent that does not report it.
+  bool reports_deployments = 11;
+  // Deployments whose executor is running on this agent right now.
+  repeated string active_deployment_ids = 12;
+  // Containers created by deployments, running or not, for resolving interrupted ones.
+  repeated DeploymentContainerState deployment_containers = 13;
+  // Build identity of the agent binary: git commit, release channel (dev, nightly, stable) and
+  // build time (RFC 3339). Empty from agents built before this field existed.
+  string agent_commit = 14;
+  string agent_channel = 15;
+  string agent_build_time = 16;
+  // Container events since the last heartbeat that the master cannot see from telemetry,
+  // such as a process killed by the out-of-memory killer.
+  repeated ContainerEvent container_events = 17;
+}
+
+message ContainerEvent {
+  string container_name = 1;
+  // "oom": the kernel killed a process in the container for exceeding its memory limit.
+  string kind = 2;
+  // Unix seconds, from the Docker event.
+  int64 timestamp = 3;
+}
+
+message DeploymentContainerState {
+  string deployment_id = 1;
+  string container_name = 2;
+  // Docker state: running, exited, created, ...
+  string state = 3;
+  // Docker health status: healthy, unhealthy, starting, or empty without a health check.
+  string health = 4;
+  // True when the service's route file sends traffic to this container.
+  bool routed = 5;
+}
+
+message HeartbeatResponse {
+  bool acknowledged = 1;
+  int64 timestamp = 2;
+}
+
+message MasterTask {
+  string task_id = 1;
+  string node_id = 2;
+  oneof task {
+    DeployRequest deploy = 3;
+    ExecCommandRequest exec = 4;
+    ContainerActionRequest container_action = 5;
+    GetContainerLogsRequest container_logs = 6;
+  }
+}
+
+message AgentTaskResult {
+  string task_id = 1;
+  string node_id = 2;
+  oneof result {
+    DeployLogChunk deploy_log = 3;
+    ExecCommandResponse exec_result = 4;
+    ContainerActionResponse container_action_result = 5;
+    ContainerLogsResponse container_logs_result = 6;
+  }
+}

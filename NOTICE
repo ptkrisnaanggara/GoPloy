@@ -1,0 +1,12 @@
+GoPloy
+Copyright 2026 GoPloy contributors
+
+This product is a modified version of Tako (https://github.com/gettako/tako),
+Copyright 2026 Tako Authors, licensed under the Apache License, Version 2.0.
+It was forked from upstream commit 9eb5187 (release 0.5.0) and has been
+renamed and changed since; the changes are recorded in this repository's
+git history and CHANGELOG.md.
+
+The Tako name and logo are trademarks of their owner and are not used by
+GoPloy. The GoPloy name and mark are not affiliated with or endorsed by the
+upstream project.
