@@ -35,4 +35,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The installer is served from this repository
   (`https://raw.githubusercontent.com/ptkrisnaanggara/goploy/main/install.sh`).
 
-This release starts from upstream 0.5.0; see [NOTICE](NOTICE).
+This release is developed from [Tako](https://github.com/gettako/tako) 0.5.0; see [NOTICE](NOTICE).

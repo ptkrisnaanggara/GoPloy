@@ -14,6 +14,12 @@
 </p>
 
 <p align="center">
+  <sub>GoPloy is built on <a href="https://github.com/gettako/tako">Tako</a>: it started from
+  Tako 0.5.0 and adds running a service on several nodes, with load balancing across them over a
+  WireGuard mesh. It is a separate project, not affiliated with or endorsed by Tako.</sub>
+</p>
+
+<p align="center">
   <a href="https://github.com/ptkrisnaanggara/goploy/releases"><img alt="Release" src="https://img.shields.io/github/v/release/ptkrisnaanggara/goploy?style=for-the-badge" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/ptkrisnaanggara/goploy?style=for-the-badge" /></a>
   <a href="https://github.com/ptkrisnaanggara/goploy/actions/workflows/server.yml"><img alt="Server CI" src="https://img.shields.io/github/actions/workflow/status/ptkrisnaanggara/goploy/server.yml?branch=main&style=for-the-badge&label=server" /></a>
@@ -115,5 +121,6 @@ as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-[Apache 2.0](LICENSE). GoPloy is a derivative work; see [NOTICE](NOTICE) for the
-original copyright and attribution.
+[Apache 2.0](LICENSE). GoPloy is developed from
+[Tako](https://github.com/gettako/tako) (Copyright 2026 Tako Authors, Apache 2.0); see
+[NOTICE](NOTICE) for the original copyright and attribution.
