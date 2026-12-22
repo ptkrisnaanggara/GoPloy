@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-22
+
 ### Added
 - **Twelve more Compose templates:** Umami, Metabase, Vaultwarden, NocoDB, Gitea, Directus, Ghost,
-  Nextcloud, Grafana, Open WebUI, listmonk and Stirling PDF. Passwords and keys are generated for
-  every service, and databases stay on the stack's own network.
+  Nextcloud, Grafana, Open WebUI, listmonk and Stirling PDF. That makes fifteen, under *New Service →
+  Compose → Template*.
+- Every template that needs passwords or encryption keys gets new random ones for every service. They
+  are in the form's environment variables. Databases stay on the stack's own network.
+- The deployments guide says how to get the first account of each app and which settings it needs.
+
+### Changed
+- The template list in the create form scrolls, so the compose file stays in reach.
 
 ## [0.1.6] - 2026-12-22
 
