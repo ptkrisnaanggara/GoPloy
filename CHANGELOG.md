@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
+### Changed
+- **A dead container is noticed within about 5 seconds instead of 15** when its service runs on
+  several nodes and has a health check path.
+- **A request that cannot reach a container is sent to another node.** Page loads answered with 502
+  or 503 are tried again too. Requests that change data, such as a submitted form, are repeated only
+  when nothing was sent to a container yet.
+
+### Fixed
+- **Route files were not rewritten after an update.** Services on several nodes kept the routes the
+  previous version wrote until their next deploy. A node now gets them again whenever its agent
+  connects.
+- A stopped service on several nodes no longer gets its routes back when one of its nodes returns
+  after being offline.
+
 ## [0.1.3] - 2026-12-22
 
 ### Fixed

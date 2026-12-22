@@ -247,3 +247,63 @@ func TestMeshNodeJoiningLaterBecomesABackend(t *testing.T) {
 		}
 	}
 }
+
+func TestResyncRoutesOnConnect(t *testing.T) {
+	orch, srv, nodes := placementRig(t, []string{"203.0.113.10", "203.0.113.20"}, nil)
+	ctx := context.Background()
+	meshBeat(t, orch, nodes[0].id, meshKey('a'))
+	meshBeat(t, orch, nodes[1].id, meshKey('b'))
+	dep, err := orch.TriggerDeploy(ctx, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := make(chan string, 50)
+	stop := make(chan struct{})
+	defer close(stop)
+	for _, n := range nodes {
+		receiveDeploy(t, n)
+		go answerActions(n, actions, stop)
+	}
+	for _, n := range nodes {
+		sendLog(n, dep.ID, "Live", "live", false)
+	}
+	waitDeployStatus(t, orch, dep.ID, "live")
+	drain := func() (syncs int) {
+		for {
+			select {
+			case a := <-actions:
+				if strings.HasPrefix(a, "sync-routes:") {
+					syncs++
+				}
+			case <-time.After(300 * time.Millisecond):
+				return syncs
+			}
+		}
+	}
+	drain() // the deploy's own route sync
+
+	orch.ResyncRoutesOnConnect(ctx, nodes[1].id)
+	if n := drain(); n != 2 {
+		t.Fatalf("route syncs after node-b connected = %d, want one per node", n)
+	}
+
+	set := func(q string, args ...any) {
+		t.Helper()
+		if _, err := orch.DB().Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(`UPDATE deployments SET status = 'deploying' WHERE id = ?`, dep.ID)
+	orch.ResyncRoutesOnConnect(ctx, nodes[1].id)
+	if n := drain(); n != 0 {
+		t.Fatalf("a running deploy writes its own routes, got %d syncs", n)
+	}
+	set(`UPDATE deployments SET status = 'live' WHERE id = ?`, dep.ID)
+
+	set(`UPDATE services SET status = 'stopped' WHERE id = ?`, srv.ID)
+	orch.ResyncRoutesOnConnect(ctx, nodes[1].id)
+	orch.ResyncMeshRoutes(ctx, nodes[1].id)
+	if n := drain(); n != 0 {
+		t.Fatalf("a stopped service must keep no route, got %d syncs", n)
+	}
+}

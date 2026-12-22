@@ -23,6 +23,10 @@ type meshDoc struct {
 			Headers struct {
 				CustomRequestHeaders map[string]string `yaml:"customRequestHeaders"`
 			} `yaml:"headers"`
+			Retry *struct {
+				Attempts int      `yaml:"attempts"`
+				Status   []string `yaml:"status"`
+			} `yaml:"retry"`
 		} `yaml:"middlewares"`
 		Services map[string]struct {
 			LoadBalancer struct {
@@ -33,8 +37,9 @@ type meshDoc struct {
 					} `yaml:"cookie"`
 				} `yaml:"sticky"`
 				HealthCheck *struct {
-					Path    string            `yaml:"path"`
-					Headers map[string]string `yaml:"headers"`
+					Path     string            `yaml:"path"`
+					Interval string            `yaml:"interval"`
+					Headers  map[string]string `yaml:"headers"`
 				} `yaml:"healthCheck"`
 				Servers []struct {
 					URL string `yaml:"url"`
@@ -123,12 +128,25 @@ func TestWriteDynamicConfig_MeshRoutingSpreadsTrafficAcrossNodes(t *testing.T) {
 		if !found {
 			t.Fatalf("router %s does not tag mesh requests: %v", name, r.Middlewares)
 		}
+		if last := r.Middlewares[len(r.Middlewares)-1]; last != "web-retry" {
+			t.Fatalf("router %s must end with the retry, got %v", name, r.Middlewares)
+		}
 	}
 	if v := doc.HTTP.Middlewares["web-mesh-tag"].Headers.CustomRequestHeaders[traefik.MeshServiceHeader]; v != "web" {
 		t.Fatalf("mesh tag header = %q", v)
 	}
 
+	if r := doc.HTTP.Middlewares["web-retry"].Retry; r == nil || r.Attempts != 3 || strings.Join(r.Status, ",") != "502,503" {
+		t.Fatalf("retry = %+v", r)
+	}
+	if len(mesh.Middlewares) != 0 {
+		t.Fatalf("forwarded requests are retried by the node that forwards them: %v", mesh.Middlewares)
+	}
+
 	hc := doc.HTTP.Services["web"].LoadBalancer.HealthCheck
+	if hc != nil && hc.Interval != "5s" {
+		t.Fatalf("health check interval = %s, want 5s across nodes", hc.Interval)
+	}
 	if hc == nil || hc.Path != "/health" || hc.Headers[traefik.MeshServiceHeader] != "web" {
 		t.Fatalf("health check = %+v, want path /health and the mesh header", hc)
 	}
@@ -161,6 +179,9 @@ func TestWriteDynamicConfig_MeshRoutingInMaintenanceServesNothing(t *testing.T) 
 	if got := serverURLs(doc, "web"); len(got) != 0 {
 		t.Fatalf("maintenance mode must not forward to other nodes: %v", got)
 	}
+	if doc.HTTP.Middlewares["web-retry"].Retry != nil {
+		t.Fatal("maintenance mode has nothing to retry")
+	}
 	if got := serverURLs(doc, "web-local"); len(got) != 0 {
 		t.Fatalf("maintenance mode must not answer forwarded traffic: %v", got)
 	}
@@ -173,7 +194,7 @@ func TestWriteDynamicConfig_SingleNodeHasNoMeshRouting(t *testing.T) {
 		TargetPort:  80,
 		EnableTLS:   true,
 	})
-	if strings.Contains(raw, "mesh") || strings.Contains(raw, "web-local") || strings.Contains(raw, "sticky") {
+	if strings.Contains(raw, "mesh") || strings.Contains(raw, "web-local") || strings.Contains(raw, "sticky") || strings.Contains(raw, "retry") {
 		t.Fatalf("a single-node service must not get mesh routing:\n%s", raw)
 	}
 }

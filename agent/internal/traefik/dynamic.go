@@ -43,6 +43,12 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 	if cfg.MeshRouting {
 		cfg.Middlewares = append([]string{meshTagMiddleware(configName)}, cfg.Middlewares...)
 	}
+	// Last, so that only the request to a backend is repeated and not the other middlewares.
+	remoteServers := cleanServers(cfg.RemoteServers)
+	retry := len(remoteServers) > 0 && !cfg.MaintenanceMode
+	if retry {
+		cfg.Middlewares = append(cfg.Middlewares[:len(cfg.Middlewares):len(cfg.Middlewares)], configName+"-retry")
+	}
 
 	certResolver := cfg.CertResolver
 	if certResolver == "" {
@@ -176,7 +182,6 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 	// out to another node, so a request crosses the mesh at most once. The forwarding node tags
 	// the request with the service, because each node answers on its own sslip.io name and a host
 	// rule would not match the other nodes' names.
-	remoteServers := cleanServers(cfg.RemoteServers)
 	if cfg.MeshRouting && !cfg.GatewayOnly {
 		b.WriteString(fmt.Sprintf("    %s-mesh:\n", configName))
 		b.WriteString(fmt.Sprintf("      rule: \"Header(`%s`, `%s`)\"\n", MeshServiceHeader, meshServiceName(cfg)))
@@ -186,8 +191,14 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 	}
 
 	// Middleware definitions (must be after all routers)
-	if needsRedirect || pathMiddlewares.Len() > 0 || cfg.MeshRouting {
+	if needsRedirect || pathMiddlewares.Len() > 0 || cfg.MeshRouting || retry {
 		b.WriteString("  middlewares:\n")
+		if retry {
+			// A backend that cannot be reached is retried for every request, since nothing was sent
+			// yet. A 502 or 503 is how another node's Traefik reports a dead container; Traefik
+			// repeats those only for idempotent methods, so a form is never submitted twice.
+			b.WriteString(fmt.Sprintf("    %s-retry:\n      retry:\n        attempts: 3\n        status:\n          - \"502\"\n          - \"503\"\n", configName))
+		}
 		if cfg.MeshRouting {
 			b.WriteString(fmt.Sprintf("    %s:\n      headers:\n        customRequestHeaders:\n          %s: \"%s\"\n", meshTagMiddleware(configName), MeshServiceHeader, meshServiceName(cfg)))
 		}
@@ -248,6 +259,10 @@ func writeLoadBalancer(b *strings.Builder, cfg RouteConfig, containerHost string
 			interval := cfg.HealthCheckInterval
 			if interval <= 0 {
 				interval = 15
+				// Other nodes can take over, so notice a dead one sooner.
+				if cfg.MeshRouting {
+					interval = 5
+				}
 			}
 			timeout := cfg.HealthCheckTimeout
 			if timeout <= 0 {
