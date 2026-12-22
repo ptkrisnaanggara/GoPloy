@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Fixed
+- **Traffic was never shared between nodes.** The firewall rule that keeps the mesh port (8088)
+  closed to the internet also dropped the requests Traefik sends to other nodes, so every request
+  was served by the node that received it. The agent now replaces that rule on update; the port
+  stays closed to the internet.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed

@@ -2,6 +2,9 @@ package mesh
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -114,11 +117,73 @@ func TestApplyOnlyAfterSetupAndOnlyWhenChanged(t *testing.T) {
 		"Endpoint = 203.0.113.7:51820",
 		"AllowedIPs = 10.88.0.3/32",
 		"ip addr add 10.88.0.2/16 dev wg-goploy",
-		"--dport 8088 ! -i wg-goploy -j DROP",
+		"--dport 8088 ! -i wg-goploy ! -o wg-goploy -j DROP",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("apply script lacks %q:\n%s", want, script)
 		}
+	}
+}
+
+// Runs the firewall part of the script against a fake iptables that keeps its rules in a file.
+func TestFirewallRuleReplacesTheOneThatBlockedOutgoingMeshTraffic(t *testing.T) {
+	const (
+		oldRule = "DOCKER-USER -p tcp --dport 8088 ! -i wg-goploy -j DROP"
+		newRule = "DOCKER-USER -p tcp --dport 8088 ! -i wg-goploy ! -o wg-goploy -j DROP"
+		other   = "DOCKER-USER -s 192.0.2.1 -j DROP"
+	)
+	script := setupScript(DefaultPort)
+	start := strings.Index(script, "old=")
+	if start < 0 {
+		t.Fatal("no firewall part in the setup script")
+	}
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules")
+	bin := map[string]string{
+		"chroot": "#!/bin/sh\nshift\nexec \"$@\"\n",
+		"iptables": `#!/bin/sh
+op=$1; shift
+case $op in
+-C) grep -Fxq -- "$*" "$RULES" ;;
+-I) [ -z "$REFUSE" ] || exit 1; { echo "$*"; cat "$RULES"; } > "$RULES.new" && mv "$RULES.new" "$RULES" ;;
+-D) n=$(grep -Fxn -m1 -- "$*" "$RULES" | cut -d: -f1); [ -n "$n" ] || exit 1
+    sed "${n}d" "$RULES" > "$RULES.new" && mv "$RULES.new" "$RULES" ;;
+esac
+`,
+	}
+	for name, body := range bin {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(before []string, env ...string) string {
+		t.Helper()
+		if err := os.WriteFile(rules, []byte(strings.Join(before, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ { // the script runs again every few minutes
+			cmd := exec.Command("sh", "-c", "set -e\n"+script[start:])
+			cmd.Env = append(os.Environ(), append(env, "PATH="+dir+":"+os.Getenv("PATH"), "RULES="+rules)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("script failed: %v\n%s", err, out)
+			}
+		}
+		got, err := os.ReadFile(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(got))
+	}
+
+	if got, want := run([]string{oldRule, other, oldRule}), newRule+"\n"+other; got != want {
+		t.Errorf("after an update:\n%s\nwant:\n%s", got, want)
+	}
+	if got, want := run([]string{other}), newRule+"\n"+other; got != want {
+		t.Errorf("on a new node:\n%s\nwant:\n%s", got, want)
+	}
+	// Without the new rule the old one must stay, or the port would be open to the internet.
+	if got, want := run([]string{oldRule}, "REFUSE=1"), oldRule; got != want {
+		t.Errorf("when the new rule cannot be added:\n%s\nwant:\n%s", got, want)
 	}
 }
 
