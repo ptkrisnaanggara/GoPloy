@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Automatic updates.** *Settings → Overview → Automatic updates* installs new releases by
+  itself once a day, in an hour you pick. It runs the same ordered cluster update as *Update
+  Platform* (snapshot, checks on every node, workers first, master last, rollback of a node that
+  does not come back), never while a deployment runs, and shows what its last check did.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

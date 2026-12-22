@@ -34,6 +34,18 @@ An update restarts the agent, Traefik or the master, which would cut a build or 
 
 A stopping agent also waits up to five minutes for running deployments to finish (`GOPLOY_SHUTDOWN_GRACE`). That needs `stop_grace_period: 6m` on the `goploy-agent` service, which new installs have; on an existing node add it to `/opt/goploy/docker-compose.yml`. If a deployment is interrupted anyway, the master marks it live or failed within seconds of the agent coming back.
 
+## Automatic updates
+
+GoPloy can install new versions by itself. Open **Settings → Overview**, turn on **Automatic updates** and pick the **Update window**, an hour in UTC; the card shows it in your own time as well.
+
+Once a day, inside that hour, the master checks for a newer release (the newest commit on `main` on a nightly cluster). When there is one it runs the same whole-cluster update as **Update Platform**: a snapshot first, every node checked before anything is touched, agents one at a time and the master last, and a node that does not come back is put back on its previous version.
+
+- A running deployment is never cut off. The update waits and tries again every few minutes within the same hour; if the hour ends first, it tries again the next day.
+- There is one attempt a day. If it is refused, for example because a node fails the checks, the card shows why under **Last check** and nothing was touched.
+- Every automatic update is in the audit log as *Automatic update*.
+
+Pick an hour with little traffic: each service restarts briefly when its node is updated. Leave it off if you want to read the release notes before every update.
+
 ## Switch channel
 
 The cluster runs one channel and every node moves together. In **Settings → Overview → Update Platform**, pick the other channel under **Channel**.

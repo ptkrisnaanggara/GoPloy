@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -53,6 +52,12 @@ func registerOTARoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 	coord := newOTACoordinator(otaCluster{orch}, otaDataDir())
 	coord.Resume(context.Background())
 
+	registerAutoUpdateRoutes(r, orch)
+	// Only a server with a database file runs the schedule; tests and in-memory runs do not.
+	if otaDataDir() != "" {
+		go newAutoUpdater(orch, coord).run(context.Background(), 5*time.Minute)
+	}
+
 	registerChannelRoutes(r, orch, coord)
 
 	// GET /api/v1/system/ota: the latest run, or null.
@@ -73,67 +78,95 @@ func registerOTARoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 		if refuseUpdateWhileDeploying(w, r, orch, nil, forceRequested(r)) {
 			return
 		}
-		target, tag := "", ""
-		if buildinfo.Channel == "stable" {
-			tag, target = latestReleaseTarget(r.Context())
-			if target == "" {
-				RespondError(w, http.StatusBadGateway, "could not read the latest release from GitHub")
-				return
-			}
-		} else if target = mainHead(r.Context()); target == "" {
-			RespondError(w, http.StatusBadGateway, "could not read the latest commit on main from GitHub")
-			return
-		}
-		pending, err := coord.Pending(r.Context(), target, buildinfo.Commit, req.NodeIDs)
-		if err != nil {
-			RespondError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if len(req.NodeIDs) > 0 && len(selectNodes(allNodes(r.Context(), coord), req.NodeIDs)) == 0 {
-			RespondError(w, http.StatusBadRequest, "none of the selected nodes exist")
-			return
-		}
-		if len(pending) == 0 {
-			RespondJSON(w, http.StatusConflict, map[string]any{"error": "every node already runs " + short(target), "status": http.StatusConflict, "code": "up_to_date"})
-			return
-		}
-		if failures, err := coord.Preflight(r.Context(), req.NodeIDs); err != nil {
-			RespondError(w, http.StatusInternalServerError, err.Error())
-			return
-		} else if len(failures) > 0 {
-			RespondJSON(w, http.StatusConflict, map[string]any{
-				"error":    "Not started, nothing was touched. " + describeFailures(failures),
-				"status":   http.StatusConflict,
-				"code":     "preflight_failed",
-				"failures": failures,
-			})
-			return
-		}
-
-		snapshotID := ""
-		if snap, err := ExecuteSnapshot(r.Context(), orch); err == nil && snap != nil {
-			snapshotID = snap.ID
-		}
-		if dbConn := orch.DB(); dbConn != nil {
-			_, _ = dbConn.ExecContext(r.Context(), "PRAGMA wal_checkpoint(TRUNCATE);")
-		}
-		_, _ = orch.RecordAudit(r.Context(), orchestrator.AuditLogInput{
-			Action: "system_update", TargetType: "cluster", TargetID: "all", TargetName: "GoPloy cluster",
-			IPAddress: extractRequestIP(r),
-			Metadata:  map[string]any{"mode": "ota", "target": target, "tag": tag, "snapshotId": snapshotID},
-		})
-
-		run, err := coord.StartRelease(r.Context(), tag, target, snapshotID, buildinfo.Commit, req.NodeIDs)
-		if errors.Is(err, errOTARunning) {
-			RespondError(w, http.StatusConflict, err.Error())
-			return
-		}
-		if err != nil {
-			RespondError(w, http.StatusConflict, err.Error())
+		run, refusal := startClusterUpdate(r.Context(), orch, coord, req.NodeIDs, extractRequestIP(r), "")
+		if refusal != nil {
+			refusal.respond(w)
 			return
 		}
 		RespondJSON(w, http.StatusAccepted, map[string]any{"run": run})
 	})
+}
+
+// updateRefusal is why a cluster update did not start; nothing was touched.
+type updateRefusal struct {
+	Status int
+	Code   string
+	Msg    string
+	Extra  map[string]any
+}
+
+func (u *updateRefusal) respond(w http.ResponseWriter) {
+	if u.Code == "" && u.Extra == nil {
+		RespondError(w, u.Status, u.Msg)
+		return
+	}
+	body := map[string]any{"error": u.Msg, "status": u.Status}
+	if u.Code != "" {
+		body["code"] = u.Code
+	}
+	for k, v := range u.Extra {
+		body[k] = v
+	}
+	RespondJSON(w, u.Status, body)
+}
+
+// startClusterUpdate moves nodeIDs (every node when empty) to the latest release, or to the head
+// of main on nightly: preflight, a snapshot, then workers one at a time and the master last. trigger
+// is "" for an operator's request and "auto" for the scheduled update.
+func startClusterUpdate(ctx context.Context, orch *orchestrator.Orchestrator, coord *otaCoordinator, nodeIDs []string, ip, trigger string) (*OTARun, *updateRefusal) {
+	target, tag := "", ""
+	if buildinfo.Channel == "stable" {
+		tag, target = latestReleaseTarget(ctx)
+		if target == "" {
+			return nil, &updateRefusal{Status: http.StatusBadGateway, Msg: "could not read the latest release from GitHub"}
+		}
+	} else if target = mainHead(ctx); target == "" {
+		return nil, &updateRefusal{Status: http.StatusBadGateway, Msg: "could not read the latest commit on main from GitHub"}
+	}
+	pending, err := coord.Pending(ctx, target, buildinfo.Commit, nodeIDs)
+	if err != nil {
+		return nil, &updateRefusal{Status: http.StatusInternalServerError, Msg: err.Error()}
+	}
+	if len(nodeIDs) > 0 && len(selectNodes(allNodes(ctx, coord), nodeIDs)) == 0 {
+		return nil, &updateRefusal{Status: http.StatusBadRequest, Msg: "none of the selected nodes exist"}
+	}
+	if len(pending) == 0 {
+		return nil, &updateRefusal{Status: http.StatusConflict, Code: "up_to_date", Msg: "every node already runs " + short(target)}
+	}
+	if failures, err := coord.Preflight(ctx, nodeIDs); err != nil {
+		return nil, &updateRefusal{Status: http.StatusInternalServerError, Msg: err.Error()}
+	} else if len(failures) > 0 {
+		return nil, &updateRefusal{
+			Status: http.StatusConflict,
+			Code:   "preflight_failed",
+			Msg:    "Not started, nothing was touched. " + describeFailures(failures),
+			Extra:  map[string]any{"failures": failures},
+		}
+	}
+
+	snapshotID := ""
+	if snap, err := ExecuteSnapshot(ctx, orch); err == nil && snap != nil {
+		snapshotID = snap.ID
+	}
+	if dbConn := orch.DB(); dbConn != nil {
+		_, _ = dbConn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);")
+	}
+	meta := map[string]any{"mode": "ota", "target": target, "tag": tag, "snapshotId": snapshotID}
+	audit := orchestrator.AuditLogInput{
+		Action: "system_update", TargetType: "cluster", TargetID: "all", TargetName: "GoPloy cluster",
+		IPAddress: ip, Metadata: meta,
+	}
+	if trigger == "auto" {
+		meta["trigger"] = "auto"
+		audit.ActorName = "Automatic update"
+	}
+	_, _ = orch.RecordAudit(ctx, audit)
+
+	run, err := coord.StartRelease(ctx, tag, target, snapshotID, buildinfo.Commit, nodeIDs)
+	if err != nil {
+		return nil, &updateRefusal{Status: http.StatusConflict, Msg: err.Error()}
+	}
+	return run, nil
 }
 
 func allNodes(ctx context.Context, c *otaCoordinator) []otaNodeInfo {

@@ -3563,6 +3563,57 @@ paths:
           description: Deployments are still running (code deployments_in_progress). Repeat with force true to update anyway.
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/system/auto-update:
+    get:
+      summary: Get the automatic update schedule
+      description: Whether the master updates the cluster by itself once a day, the UTC hour it may start in, and what the last daily attempt did.
+      operationId: getAutoUpdate
+      tags:
+      - System
+      responses:
+        '200':
+          description: The schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoUpdateSettings'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    put:
+      summary: Turn automatic updates on or off
+      description: When on, once a day in the chosen UTC hour the master checks for a newer release (newer main on nightly) and starts the same ordered cluster update as POST /api/v1/system/ota. It never starts while a deployment or another update runs; it waits and tries again within the hour. Admin only.
+      operationId: setAutoUpdate
+      tags:
+      - System
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - enabled
+              properties:
+                enabled:
+                  type: boolean
+                hour:
+                  type: integer
+                  minimum: 0
+                  maximum: 23
+                  description: UTC hour in which an update may start. Absent keeps the current one.
+      responses:
+        '200':
+          description: The saved schedule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoUpdateSettings'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
   /api/v1/system/ota:
     get:
       summary: Get the latest cluster update run
@@ -4010,6 +4061,21 @@ components:
           schema:
             $ref: '#/components/schemas/SuccessResponse'
   schemas:
+    AutoUpdateSettings:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        hour:
+          type: integer
+          description: UTC hour (0-23) in which an update may start.
+        lastAttemptAt:
+          type: string
+          format: date-time
+          description: When the last daily attempt was made.
+        lastResult:
+          type: string
+          description: What the last attempt did, for example "Up to date (v0.1.1)." or "Started the update to v0.1.2."
     DeployHook:
       type: object
       properties:

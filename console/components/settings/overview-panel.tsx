@@ -27,6 +27,7 @@ import {
   type ApiChannelInfo,
   type ApiOtaRun,
 } from "@/lib/api"
+import { AutoUpdateCard } from "@/components/settings/auto-update-card"
 import { OtaProgress } from "@/components/settings/ota-progress"
 import { channelMove, channelMoveBlocked, isOtaRunning } from "@/lib/ota"
 import {
@@ -443,6 +444,8 @@ export function OverviewPanel({ onNavigateToTab }: OverviewPanelProps) {
           </div>
         </div>
       </div>
+
+      <AutoUpdateCard />
 
       {/* 2. Proactive Attention Notice (subsystems that need action, if any) */}
       {attentionItems.length > 0 && (
