@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import {
   useDeployHook,
   useDisableDeployHook,
@@ -248,6 +249,8 @@ export function ServiceDeployHook({ service }: { service: ProjectService }) {
   const rotate = useRotateDeployHook(service.id)
   const disable = useDisableDeployHook(service.id)
   const [token, setToken] = React.useState<string | undefined>()
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [error, setError] = React.useState<string | null>(null)
 
   // Compose stacks and databases are not deployed from a pipeline.
@@ -263,14 +266,18 @@ export function ServiceDeployHook({ service }: { service: ProjectService }) {
         setError(e instanceof Error ? e.message : "Could not issue a token."),
     })
   }
-  const onDisable = () => {
-    setError(null)
-    disable.mutate(undefined, {
-      onSuccess: () => setToken(undefined),
-      onError: (e) =>
-        setError(e instanceof Error ? e.message : "Could not disable the hook."),
+  const onDisable = () =>
+    setConfirmAction({
+      title: "Disable the deploy hook?",
+      description:
+        "Its token is deleted, so pipelines that use it can no longer deploy. Turning the hook on again issues a new token.",
+      confirmLabel: "Disable hook",
+      onConfirm: async () => {
+        setError(null)
+        await disable.mutateAsync()
+        setToken(undefined)
+      },
     })
-  }
 
   const data = hook.data
   const enabled = Boolean(data?.enabled)
@@ -357,6 +364,11 @@ export function ServiceDeployHook({ service }: { service: ProjectService }) {
           pipeline. Rotating it invalidates the previous token at once.
         </p>
       )}
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }

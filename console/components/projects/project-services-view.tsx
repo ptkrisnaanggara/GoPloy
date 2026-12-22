@@ -14,6 +14,7 @@ import { ServiceTable } from "@/components/services/service-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { ViewModeToggle } from "@/components/ui/view-mode-toggle"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import { useProject, useDeleteProject } from "@/hooks/use-projects"
 import { usePlatformData } from "@/context/platform-data-context"
 import { cn } from "@/lib/utils"
@@ -47,10 +48,25 @@ export function ProjectServicesView({ projectId }: ProjectServicesViewProps) {
   const project = projectQuery || projects.find((p) => p.id === projectId)
   const projectServices = services.filter((s) => s.projectId === projectId)
 
+  const confirmDeleteService = (id: string) => {
+    const service = projectServices.find((s) => s.id === id)
+    if (!service) return
+    setConfirmAction({
+      title: `Delete service ${service.name}?`,
+      description:
+        "This stops its containers and removes its routes, domains and metric history. You cannot undo it.",
+      confirmLabel: "Delete service",
+      requireText: service.name,
+      onConfirm: () => deleteService(id),
+    })
+  }
+
   const deleteProject = async (id: string) => {
     await deleteProjectMutation.mutateAsync(id)
   }
 
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [createServiceOpen, setCreateServiceOpen] = React.useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
   const [editDialogOpen, setEditDialogOpen] = React.useState(false)
@@ -384,12 +400,15 @@ export function ProjectServicesView({ projectId }: ProjectServicesViewProps) {
             <ServiceCard
               key={service.id}
               service={service}
-              onDelete={deleteService}
+              onDelete={confirmDeleteService}
             />
           ))}
         </div>
       ) : (
-        <ServiceTable services={filteredServices} onDelete={deleteService} />
+        <ServiceTable
+          services={filteredServices}
+          onDelete={confirmDeleteService}
+        />
       )}
 
       <CreateServiceDialog
@@ -411,6 +430,11 @@ export function ProjectServicesView({ projectId }: ProjectServicesViewProps) {
           await deleteProject(id)
           window.location.assign("/projects")
         }}
+      />
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
       />
     </div>
   )
