@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,62 @@ const reconcileMissThreshold = 3
 type deployReconciler struct {
 	mu     sync.Mutex
 	misses map[string]map[string]int // nodeID -> deploymentID -> consecutive misses
+
+	fanouts  map[string]*deployFanout          // deploymentID -> its running pipeline
+	outcomes map[string]map[string]nodeOutcome // deploymentID -> nodeID, for deployments without a pipeline
+}
+
+// deployFanout is how a running pipeline hears that a node's agent dropped its deployment.
+type deployFanout struct {
+	nodes  int
+	waits  func(nodeID string) bool // the node takes part and has not finished
+	report func(nodeID string, live bool, reason string)
+}
+
+type nodeOutcome struct {
+	live   bool
+	reason string
+}
+
+func (r *deployReconciler) setFanout(depID string, f *deployFanout) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fanouts == nil {
+		r.fanouts = make(map[string]*deployFanout)
+	}
+	r.fanouts[depID] = f
+}
+
+func (r *deployReconciler) dropFanout(depID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.fanouts, depID)
+}
+
+func (r *deployReconciler) fanout(depID string) *deployFanout {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fanouts[depID]
+}
+
+// addOutcome stores what became of depID on nodeID and returns a copy of all outcomes so far.
+func (r *deployReconciler) addOutcome(depID, nodeID string, out nodeOutcome) map[string]nodeOutcome {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.outcomes == nil {
+		r.outcomes = make(map[string]map[string]nodeOutcome)
+	}
+	if r.outcomes[depID] == nil {
+		r.outcomes[depID] = make(map[string]nodeOutcome)
+	}
+	r.outcomes[depID][nodeID] = out
+	return maps.Clone(r.outcomes[depID])
+}
+
+func (r *deployReconciler) dropOutcomes(depID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.outcomes, depID)
 }
 
 // observe records one heartbeat for nodeID and returns the candidates that have now been missed
@@ -112,7 +170,8 @@ func (o *Orchestrator) reconcileInterruptedDeployments(ctx context.Context, node
 		return
 	}
 	rows, err := o.db.QueryContext(ctx, `SELECT d.id FROM deployments d JOIN services s ON s.id = d.service_id
-		WHERE s.node_id = ? AND d.status IN ('building', 'deploying')`, nodeID)
+		WHERE d.status IN ('building', 'deploying') AND (s.node_id = ?
+			OR EXISTS (SELECT 1 FROM service_placements p WHERE p.service_id = s.id AND p.node_id = ?))`, nodeID, nodeID)
 	if err != nil {
 		return
 	}
@@ -136,8 +195,8 @@ func (o *Orchestrator) reconcileInterruptedDeployments(ctx context.Context, node
 	}
 }
 
-// resolveInterrupted persists the outcome of one interrupted deployment. It reports whether the
-// deployment reached a final state.
+// resolveInterrupted settles an interrupted deployment on one node. A deployment on several nodes
+// ends only when all of them are settled. It reports whether the deployment reached a final state.
 func (o *Orchestrator) resolveInterrupted(ctx context.Context, nodeID, depID string, all []*goployv1.DeploymentContainerState) bool {
 	dep, err := o.queries.GetDeploymentByID(ctx, depID)
 	if err != nil || (dep.Status != "building" && dep.Status != "deploying") {
@@ -152,6 +211,15 @@ func (o *Orchestrator) resolveInterrupted(ctx context.Context, nodeID, depID str
 		return false
 	}
 
+	fan := o.reconciler.fanout(depID)
+	if fan != nil && !fan.waits(nodeID) {
+		return false
+	}
+	nodes := o.ServiceNodeIDs(ctx, srv)
+	if fan == nil && !slices.Contains(nodes, nodeID) {
+		return false
+	}
+
 	var mine []*goployv1.DeploymentContainerState
 	for _, c := range all {
 		if c.GetDeploymentId() == depID {
@@ -161,6 +229,26 @@ func (o *Orchestrator) resolveInterrupted(ctx context.Context, nodeID, depID str
 	outcome, reason := decideInterrupted(mine, int(srv.Replicas), srv.Type != "database")
 	if outcome == outcomePending {
 		return false
+	}
+	if fan != nil && fan.nodes > 1 {
+		log.Printf("[orchestrator] deployment %s was interrupted on %s: %s", depID, nodeID, reason)
+		fan.report(nodeID, outcome == outcomeLive, reason)
+		return false
+	}
+	if fan == nil && len(nodes) > 1 {
+		done := o.reconciler.addOutcome(depID, nodeID, nodeOutcome{live: outcome == outcomeLive, reason: reason})
+		for _, id := range nodes {
+			if _, ok := done[id]; !ok && o.GetAgentSession(id) != nil {
+				return false
+			}
+		}
+		for id, out := range done {
+			if out.live {
+				o.recordNodeRelease(ctx, srv.ID, id, depID)
+			} else {
+				outcome, reason = outcomeFailed, fmt.Sprintf("node %s: %s", id, out.reason)
+			}
+		}
 	}
 
 	now := time.Now().UTC()
@@ -194,6 +282,14 @@ func (o *Orchestrator) resolveInterrupted(ctx context.Context, nodeID, depID str
 		return false
 	}
 	o.deployQ.cancelPipeline(depID)
+	o.reconciler.dropOutcomes(depID)
+	if len(nodes) > 1 {
+		go func() {
+			if err := o.SyncServiceRoutes(context.Background(), srv.ID); err != nil {
+				log.Printf("[mesh] sync routes of service %s after deploy %s: %v", srv.ID, depID, err)
+			}
+		}()
+	}
 	log.Printf("[orchestrator] reconciled interrupted deployment %s on %s: %s (%s)", depID, nodeID, status, reason)
 
 	serviceStatus := ""

@@ -13,6 +13,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -795,6 +796,7 @@ func (o *Orchestrator) CreateService(ctx context.Context, p CreateServiceParams)
 			// A Compose stack has no container named after the service: the route needs the
 			// compose service that answers. The API already refused a stack where it is ambiguous.
 			target, _ := ResolveDomainTarget(db.Service{ComposeFile: p.ComposeFile}, "")
+			// Port stays 0: the domain follows the service's own port.
 			_, _ = o.queries.CreateServiceDomain(ctx, db.CreateServiceDomainParams{
 				TargetService:   target,
 				ID:              "dom-" + randomHex(8),
@@ -802,7 +804,6 @@ func (o *Orchestrator) CreateService(ctx context.Context, p CreateServiceParams)
 				Domain:          domain,
 				Ssl:             1,
 				IsPrimary:       1,
-				Port:            80,
 				Path:            "/",
 				CertificateType: "letsencrypt",
 			})
@@ -1555,6 +1556,26 @@ func (o *Orchestrator) runDeploymentPipeline(srv db.Service, depID, previewDomai
 			t.sess.RegisterDeployLogCallback(depID, forward(t))
 			defer t.sess.UnregisterDeployLogCallback(depID)
 		}
+		o.reconciler.setFanout(depID, &deployFanout{
+			nodes: len(targets),
+			waits: func(nodeID string) bool {
+				termMu.Lock()
+				defer termMu.Unlock()
+				return !terminal[nodeID] && slices.ContainsFunc(targets, func(t deployTarget) bool { return t.nodeID == nodeID })
+			},
+			report: func(nodeID string, live bool, reason string) {
+				step := "Deploy"
+				if live {
+					step = "Live"
+				}
+				for _, t := range targets {
+					if t.nodeID == nodeID {
+						forward(t)(&goployv1.DeployLogChunk{Step: step, Message: "The agent no longer runs this deployment: " + reason, IsError: !live})
+					}
+				}
+			},
+		})
+		defer o.reconciler.dropFanout(depID)
 		for _, label := range skippedNodes {
 			onChunk(&goployv1.DeployLogChunk{
 				Step:    "Queued",

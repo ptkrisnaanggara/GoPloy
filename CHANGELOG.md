@@ -7,15 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+- **A deploy to several nodes was marked live as soon as the primary node finished.** When another
+  node needed about ten seconds longer, for example to build without a cache, its result was lost
+  and it never received traffic. The deploy now ends when every node has finished. An agent that
+  restarts mid-deploy, or a master restart, settles each node on its own.
+- **A domain added without a port returned 503.** It was stored with port 80 and overrode the
+  service's port on the next route sync. Such a domain now follows the service's port. Existing
+  domains with port 80 are corrected on update when the service does not list port 80.
+
+## [0.1.1] - 2026-12-21
+
 ### Added
 - **Automatic updates.** *Settings → Overview → Automatic updates* installs new releases by
   itself once a day, in an hour you pick. It runs the same ordered cluster update as *Update
   Platform* (snapshot, checks on every node, workers first, master last, rollback of a node that
   does not come back), never while a deployment runs, and shows what its last check did.
-
-## [0.1.1] - 2026-12-21
-
-### Added
 - **Deploy from GitLab CI/CD.** *New Service → Application → GitLab CI/CD* creates a service that
   its pipeline deploys: GitLab builds and pushes the image, then calls the service's deploy hook
   with the new tag. The dialog shows the deploy URL, a one-time token and a ready

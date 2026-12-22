@@ -44,6 +44,16 @@ export function resolveDomainContainer(
   )
 }
 
+/** The port a domain reaches. Port 0 follows the service's own port; Compose routes default to 80. */
+export function effectiveDomainPort(
+  service: ProjectService,
+  domain: Pick<ServiceDomain, "targetPort">
+): number {
+  if (domain.targetPort) return domain.targetPort
+  if (service.composeContent) return 80
+  return getMainContainer(service)?.ports[0]?.port ?? 80
+}
+
 /** How a container's last run ended; Docker's OOM flag decides, exit 137 alone proves nothing. */
 export function lastExitLabel(
   c: Pick<ContainerRuntime, "exitCode" | "finishedAt" | "oomKilled">
