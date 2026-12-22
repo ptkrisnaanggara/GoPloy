@@ -27,6 +27,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import { motion } from "motion/react"
 import { Flag } from "@/components/ui/flag"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -124,6 +125,8 @@ export function NodeDetailView({ nodeId }: NodeDetailViewProps) {
   const [copiedIp, setCopiedIp] = React.useState(false)
   const [isRestartingAgent, setIsRestartingAgent] = React.useState(false)
   const [agentRestartSuccess, setAgentRestartSuccess] = React.useState(false)
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [isPruning, setIsPruning] = React.useState(false)
   const [pruneSuccess, setPruneSuccess] = React.useState<string | null>(null)
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
@@ -392,7 +395,15 @@ export function NodeDetailView({ nodeId }: NodeDetailViewProps) {
 
               <DropdownMenuItem
                 disabled={isPruning || !node.agentConnected}
-                onClick={handlePruneDisk}
+                onClick={() =>
+                  setConfirmAction({
+                    title: `Prune the Docker cache on ${node.name}?`,
+                    description:
+                      "This deletes untagged images and unused build cache, so the next build may take longer. Containers, tagged images and volumes stay.",
+                    confirmLabel: "Prune cache",
+                    onConfirm: handlePruneDisk,
+                  })
+                }
                 className="gap-2 text-xs"
               >
                 {isPruning ? (
@@ -826,6 +837,11 @@ export function NodeDetailView({ nodeId }: NodeDetailViewProps) {
           await deleteNode(id, options)
           window.location.assign("/nodes")
         }}
+      />
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
       />
     </div>
   )

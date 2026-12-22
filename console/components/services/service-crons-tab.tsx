@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import {
   Dialog,
   DialogContent,
@@ -64,6 +65,8 @@ export function ServiceCronsTab({ service }: ServiceCronsTabProps) {
   const deleteCronMutation = useDeleteServiceCron(service.id)
   const triggerCronMutation = useTriggerServiceCron(service.id)
 
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null)
 
   // Create Modal State
@@ -122,15 +125,13 @@ export function ServiceCronsTab({ service }: ServiceCronsTabProps) {
     }
   }
 
-  const handleDelete = async (cron: ApiCronJob) => {
-    if (!confirm(`Are you sure you want to delete cron job "${cron.name}"?`))
-      return
-    try {
-      await deleteCronMutation.mutateAsync(cron.id)
-    } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Failed to delete cron job")
-    }
-  }
+  const handleDelete = (cron: ApiCronJob) =>
+    setConfirmAction({
+      title: `Delete cron job ${cron.name}?`,
+      description: "It stops running on its schedule. You cannot undo this.",
+      confirmLabel: "Delete cron job",
+      onConfirm: () => deleteCronMutation.mutateAsync(cron.id),
+    })
 
   const handleRunNow = async (cron: ApiCronJob) => {
     setRunningJobId(cron.id)
@@ -545,6 +546,11 @@ export function ServiceCronsTab({ service }: ServiceCronsTabProps) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }

@@ -19,6 +19,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import {
   Dialog,
   DialogContent,
@@ -88,6 +89,8 @@ export function ServiceVolumeBackupsTab({
   const restoreMutation = useRestoreVolumeBackup(service.id)
   const deleteBackupMutation = useDeleteVolumeBackup(service.id)
 
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [actionError, setActionError] = React.useState<string | null>(null)
   const [actionSuccess, setActionSuccess] = React.useState<string | null>(null)
   const [triggeringConfigId, setTriggeringConfigId] = React.useState<
@@ -502,7 +505,15 @@ export function ServiceVolumeBackupsTab({
                     type="button"
                     variant="outline"
                     size="icon-xs"
-                    onClick={() => void handleDeleteConfig(cfg)}
+                    onClick={() =>
+                      setConfirmAction({
+                        title: `Delete the backup plan for ${cfg.volumeSource}?`,
+                        description:
+                          "Scheduled backups of this volume stop. Archives that were already made stay in storage.",
+                        confirmLabel: "Delete plan",
+                        onConfirm: () => handleDeleteConfig(cfg),
+                      })
+                    }
                     aria-label={`Delete backup plan for ${cfg.volumeSource}`}
                     className="text-rose-500 hover:border-rose-500/50 hover:bg-rose-500/10"
                   >
@@ -966,6 +977,11 @@ export function ServiceVolumeBackupsTab({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }

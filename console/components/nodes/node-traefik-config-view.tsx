@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog";
 import { CodeEditor } from "@/components/ui/code-editor";
 import {
   Dialog,
@@ -96,6 +97,8 @@ export function NodeTraefikConfigView({
     Boolean(runningVersion) && runningVersion === pinnedVersion;
   const upgradeTraefikMutation = useUpgradeNodeTraefik(node.id);
 
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null);
   const [saveSuccess, setSaveSuccess] = React.useState(false);
   const [upgradeSuccess, setUpgradeSuccess] = React.useState(false);
   const [upgradeConfirmOpen, setUpgradeConfirmOpen] = React.useState(false);
@@ -160,28 +163,23 @@ export function NodeTraefikConfigView({
     }
   };
 
-  const handleDeleteFile = async (filename: string) => {
+  const handleDeleteFile = (filename: string) => {
     if (filename === "traefik.yml") return;
-    if (
-      !confirm(
-        `Are you sure you want to delete ${filename}? This action will immediately remove its routing rules from Traefik.`,
-      )
-    ) {
-      return;
-    }
-
-    try {
-      await deleteFileMutation.mutateAsync(filename);
-      onAuditLog?.(
-        "Traefik File Deleted",
-        `${node.name} (${filename})`,
-        `Deleted Traefik dynamic configuration file ${filename} on ${node.ipAddress}`,
-      );
-      setSelectedFileName("traefik.yml");
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to delete file";
-      alert(msg);
-    }
+    setConfirmAction({
+      title: `Delete ${filename}?`,
+      description:
+        "Traefik drops the routes in this file right away, so the domains in it stop working.",
+      confirmLabel: "Delete file",
+      onConfirm: async () => {
+        await deleteFileMutation.mutateAsync(filename);
+        onAuditLog?.(
+          "Traefik File Deleted",
+          `${node.name} (${filename})`,
+          `Deleted Traefik dynamic configuration file ${filename} on ${node.ipAddress}`,
+        );
+        setSelectedFileName("traefik.yml");
+      },
+    });
   };
 
   const handleCreateFile = async (e: React.FormEvent) => {
@@ -617,6 +615,11 @@ export function NodeTraefikConfigView({
           </form>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   );
 }

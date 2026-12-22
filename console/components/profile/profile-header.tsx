@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import { usePlatformData } from "@/context/platform-data-context"
 import { copyToClipboard } from "@/lib/clipboard"
 import { UserAvatar } from "@/components/ui/user-avatar"
@@ -20,6 +21,8 @@ import { imageToAvatarBlob } from "@/lib/avatar"
 export function ProfileHeader() {
   const { currentUser, setAvatar } = usePlatformData()
   const [copiedId, setCopiedId] = React.useState(false)
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [avatarBusy, setAvatarBusy] = React.useState(false)
   const [avatarError, setAvatarError] = React.useState<string | null>(null)
   const fileRef = React.useRef<HTMLInputElement>(null)
@@ -96,7 +99,15 @@ export function ProfileHeader() {
                 <button
                   type="button"
                   disabled={avatarBusy}
-                  onClick={() => void removeAvatar()}
+                  onClick={() =>
+                    setConfirmAction({
+                      title: "Remove profile photo?",
+                      description:
+                        "Your initials are shown instead. You can upload a new photo at any time.",
+                      confirmLabel: "Remove photo",
+                      onConfirm: removeAvatar,
+                    })
+                  }
                   className="text-muted-foreground hover:text-destructive hover:underline disabled:opacity-50"
                 >
                   Remove
@@ -173,6 +184,11 @@ export function ProfileHeader() {
           </Button>
         </div>
       </div>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }

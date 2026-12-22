@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+### Fixed
+- **The trash button on a service card or table row deleted the service at once.** It now asks for
+  the service name first, like *Settings → Danger Zone*.
+
+### Changed
+- **Every delete in the console asks for confirmation.** This adds a dialog for domains, port
+  mappings, backup plans, volume backup plans, user invites, the profile photo, the deploy hook and
+  *Prune Docker Cache*. Cron jobs and Traefik files use the same dialog instead of the browser's.
+  When the server refuses to delete a service, cron job, Traefik file or invite, the dialog stays
+  open and shows the reason.
+
 ## [0.1.4] - 2026-12-22
 
 ### Changed

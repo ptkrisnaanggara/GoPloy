@@ -17,6 +17,7 @@ import { z } from "zod"
 
 import { SettingsSectionHeader } from "@/components/settings/settings-section-header"
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import {
   Dialog,
   DialogContent,
@@ -115,6 +116,8 @@ export function UsersPanel() {
   const updateUserRoleMutation = useUpdateUserRole()
   const deleteUserMutation = useDeleteUser()
 
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [inviteModalOpen, setInviteModalOpen] = React.useState(false)
   const [inviteEmail, setInviteEmail] = React.useState("")
   const [inviteRole, setInviteRole] = React.useState<"member">("member")
@@ -388,7 +391,14 @@ export function UsersPanel() {
                             variant="ghost"
                             size="xs"
                             onClick={() =>
-                              revokeUserInviteMutation.mutate(inv.id)
+                              setConfirmAction({
+                                title: `Revoke the invite for ${inv.email}?`,
+                                description:
+                                  "The invite link stops working. You can send a new invite later.",
+                                confirmLabel: "Revoke invite",
+                                onConfirm: () =>
+                                  revokeUserInviteMutation.mutateAsync(inv.id),
+                              })
                             }
                             className="text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                           >
@@ -614,6 +624,11 @@ export function UsersPanel() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }

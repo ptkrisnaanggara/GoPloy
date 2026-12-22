@@ -29,6 +29,7 @@ import {
   type SettingsSection,
 } from "@/components/services/service-settings-tabs"
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog, type ConfirmAction } from "@/components/ui/confirm-dialog"
 import { CodeEditor } from "@/components/ui/code-editor"
 import {
   Dialog,
@@ -414,6 +415,8 @@ export function ServiceSettingsView({
   ])
 
   // Delete dialog state
+  const [confirmAction, setConfirmAction] =
+    React.useState<ConfirmAction | null>(null)
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
   const [moveDialogOpen, setMoveDialogOpen] = React.useState(false)
   const [deleteConfirmText, setDeleteConfirmText] = React.useState("")
@@ -1300,7 +1303,15 @@ export function ServiceSettingsView({
                             variant="ghost"
                             size="icon-xs"
                             disabled={dom.isPrimary && domains.length === 1}
-                            onClick={() => handleDeleteDomain(dom.id)}
+                            onClick={() =>
+                              setConfirmAction({
+                                title: `Delete domain ${dom.domain}?`,
+                                description:
+                                  "Visitors can no longer reach the service at this address. The DNS record is not changed.",
+                                confirmLabel: "Delete domain",
+                                onConfirm: () => handleDeleteDomain(dom.id),
+                              })
+                            }
                             className="text-muted-foreground hover:text-destructive"
                             title="Delete domain"
                           >
@@ -1989,8 +2000,16 @@ export function ServiceSettingsView({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
-                        onClick={() => handleDeletePort(idx)}
+                        onClick={() =>
+                          setConfirmAction({
+                            title: `Delete port mapping ${pm.host} to ${pm.container}?`,
+                            description: `Clients that connect to host port ${pm.host} lose access once this takes effect.`,
+                            confirmLabel: "Delete port mapping",
+                            onConfirm: () => handleDeletePort(idx),
+                          })
+                        }
                         className="text-muted-foreground hover:text-destructive"
+                        aria-label={`Delete port mapping ${pm.host} to ${pm.container}`}
                       >
                         <Trash2 className="size-3.5" />
                       </Button>
@@ -2422,7 +2441,14 @@ export function ServiceSettingsView({
                                       variant="ghost"
                                       size="sm"
                                       onClick={() =>
-                                        handleRemoveBackupPlan(plan.id)
+                                        setConfirmAction({
+                                          title: "Delete this backup plan?",
+                                          description:
+                                            "Its scheduled backups stop. Backups that were already made stay in storage.",
+                                          confirmLabel: "Delete plan",
+                                          onConfirm: () =>
+                                            handleRemoveBackupPlan(plan.id),
+                                        })
                                       }
                                       title="Delete Plan"
                                       className="h-7 w-7 p-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
@@ -3128,6 +3154,11 @@ export function ServiceSettingsView({
           )}
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
     </div>
   )
 }
