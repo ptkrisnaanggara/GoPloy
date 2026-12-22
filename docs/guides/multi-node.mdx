@@ -54,6 +54,10 @@ How it works:
 - A node is a backend only while it is online **and** has gone live with the service. A node you
   just added gets traffic after its first deploy; a node that goes offline is dropped by the others
   within a few seconds.
+- A visitor stays on one node: Traefik sets a `goploy_<service>` cookie with the first response.
+  Every node builds its own image, and two builds of one commit can differ, so a page from one node
+  may not work with another. If that node goes down, the visitor moves to a healthy one. Clients
+  that do not keep cookies are spread request by request.
 - Set a **health check path** on the service. Traefik then checks every replica on every node and
   stops sending traffic to one that fails, before the master even notices the node is gone.
 

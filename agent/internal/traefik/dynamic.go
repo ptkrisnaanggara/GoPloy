@@ -203,6 +203,11 @@ func WriteDynamicConfig(dir string, cfg RouteConfig) error {
 	writeService := func(name string, remote []string) {
 		b.WriteString(fmt.Sprintf("    %s:\n", name))
 		b.WriteString("      loadBalancer:\n")
+		// Every node builds its own image, and two builds of one commit can differ (Next.js gives
+		// each its own asset names and Server Action IDs), so a visitor stays on one node.
+		if len(remote) > 0 && !cfg.MaintenanceMode {
+			b.WriteString(fmt.Sprintf("        sticky:\n          cookie:\n            name: \"goploy_%s\"\n            httpOnly: true\n", name))
+		}
 		writeLoadBalancer(&b, cfg, containerHost, remote)
 	}
 	writeService(configName, remoteServers)

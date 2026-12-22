@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was served by the node that received it. The agent now replaces that rule on update; the port
   stays closed to the internet.
 
+### Changed
+- **A visitor of a service on several nodes stays on one node.** Every node builds its own image,
+  and two Next.js builds of one commit differ in asset names and Server Action IDs, so a form from
+  one node could fail on another. Traefik now sets a `goploy_<service>` cookie; if the node goes
+  down, the visitor moves to a healthy one.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed
