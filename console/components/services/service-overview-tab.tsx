@@ -5,7 +5,11 @@ import { Check, Copy, AlertTriangle, ExternalLink } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { ServiceMetricsChart } from "@/components/services/service-metrics-chart"
-import { lastExitLabel, resolveDomainContainer } from "@/lib/container"
+import {
+  effectiveDomainPort,
+  lastExitLabel,
+  resolveDomainContainer,
+} from "@/lib/container"
 import {
   domainEntryPoint,
   domainInternalPath,
@@ -351,7 +355,7 @@ export function ServiceOverviewTab({
                       <p className="mt-1 font-mono text-xs text-muted-foreground">
                         {path} to {internalPath}, {entryPoint}, container{" "}
                         {targetContainer?.name ?? "unset"}, port{" "}
-                        {dom.targetPort}/{dom.targetProtocol ?? "tcp"}
+                        {effectiveDomainPort(service, dom)}/{dom.targetProtocol ?? "tcp"}
                       </p>
                     </div>
 

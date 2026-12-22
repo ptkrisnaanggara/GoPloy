@@ -80,11 +80,8 @@ func handleCreateServiceDomain(orch *orchestrator.Orchestrator) http.HandlerFunc
 			return
 		}
 		if req.Port < 0 || req.Port > 65535 {
-			RespondError(w, http.StatusBadRequest, "invalid port: must be between 1 and 65535")
+			RespondError(w, http.StatusBadRequest, "invalid port: must be between 1 and 65535, or 0 to use the service's port")
 			return
-		}
-		if req.Port == 0 {
-			req.Port = 80
 		}
 		target, err := orchestrator.ResolveDomainTarget(srv, req.TargetService)
 		if err != nil {

@@ -1276,10 +1276,6 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 					if domName == "" {
 						continue
 					}
-					port := d.Port
-					if port <= 0 {
-						port = 80
-					}
 					target, _ := orchestrator.ResolveDomainTarget(srv, d.TargetService)
 					path, internalPath, perr := normalizeDomainPaths(d.Path, d.InternalPath)
 					if perr != nil {
@@ -1299,7 +1295,7 @@ func registerServiceRoutes(r chi.Router, orch *orchestrator.Orchestrator) {
 						Domain:          domName,
 						Ssl:             sslVal,
 						IsPrimary:       isPri,
-						Port:            port,
+						Port:            d.Port,
 						Path:            path,
 						InternalPath:    internalPath,
 						CertificateType: "letsencrypt",

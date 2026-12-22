@@ -75,7 +75,11 @@ import {
   parseWatchPathsInput,
 } from "@/services/services.service"
 import { useZodForm } from "@/hooks/use-zod-form"
-import { getServiceContainers, resolveDomainContainer } from "@/lib/container"
+import {
+  effectiveDomainPort,
+  getServiceContainers,
+  resolveDomainContainer,
+} from "@/lib/container"
 import {
   checkDomainDns,
   type DomainDnsResult,
@@ -1284,7 +1288,7 @@ export function ServiceSettingsView({
                               Container: {targetContainer?.name ?? "unset"}
                             </span>
                             <span>
-                              Port: {dom.targetPort}/
+                              Port: {effectiveDomainPort(service, dom)}/
                               {dom.targetProtocol ?? "tcp"}
                             </span>
                           </div>

@@ -5967,7 +5967,8 @@ components:
           example: app.example.com
         port:
           type: integer
-          default: 3000
+          default: 0
+          description: Container port the domain routes to. 0 follows the service's own port (80 for Compose services).
           example: 3000
         target_service:
           type: string
@@ -6059,7 +6060,8 @@ components:
           example: srv_web
         port:
           type: integer
-          default: 3000
+          default: 0
+          description: Container port the domain routes to. 0 follows the service's own port (80 for Compose services).
           example: 3000
         target_service:
           type: string
