@@ -31,18 +31,47 @@ When a Git deployment is triggered:
 3. The new container is named after the service and short commit hash (`goploy-app-<service>-<commit>`), so releases sit side by side until the health check passes.
 
 ### Compose templates
-**New Service → Compose → Template** has three stacks that run as they are:
+**New Service → Compose → Template** has stacks that run as they are:
 
 | Template | Images | Port |
 | --- | --- | --- |
 | Uptime Kuma | `louislam/uptime-kuma:2` | 3001 |
 | n8n | `n8nio/n8n:2` | 5678 |
 | WordPress + MariaDB | `wordpress:7`, `mariadb:11.8` | 80 |
+| Umami | `ghcr.io/umami-software/umami:3`, `postgres:17-alpine` | 3000 |
+| Metabase | `metabase/metabase:v0.66.x`, `postgres:17-alpine` | 3000 |
+| Vaultwarden | `vaultwarden/server:1.38.0` | 80 |
+| NocoDB | `nocodb/nocodb:2026.12.0`, `postgres:17-alpine` | 8080 |
+| Gitea | `gitea/gitea:28`, `postgres:17-alpine` | 3000 |
+| Directus | `directus/directus:12`, `postgres:17-alpine` | 8055 |
+| Ghost + MySQL | `ghost:6`, `mysql:8.4` | 2368 |
+| Nextcloud + MariaDB | `nextcloud:35-apache`, `mariadb:11.8` | 80 |
+| Grafana | `grafana/grafana:13.4` | 3000 |
+| Open WebUI | `ghcr.io/open-webui/open-webui:0.14` | 8080 |
+| listmonk | `listmonk/listmonk:v6.2.0`, `postgres:17-alpine` | 9000 |
+| Stirling PDF | `stirlingtools/stirling-pdf:3.6.2` | 8080 |
 
-The form shows the compose file, which you can edit first. GoPloy fills in new random database passwords as environment variables, and the stack is deployed as soon as it is created. In all three apps the first visitor creates the admin account, so open the site right away.
+The form shows the compose file, which you can edit first. GoPloy fills in new random passwords and keys as environment variables, and the stack is deployed as soon as it is created.
+
+How you get the first account depends on the app:
+
+- **The first visitor creates the admin account:** Uptime Kuma, n8n, WordPress, Metabase, NocoDB, Gitea, Ghost (at `/ghost`) and Open WebUI. Open the site right after the deploy.
+- **Sign in as `admin` with the generated `ADMIN_PASSWORD`:** Nextcloud, Grafana, listmonk (at `/admin`) and Stirling PDF. Directus uses the email `admin@example.com`, or your own `ADMIN_EMAIL` if you set it before the first deploy.
+- **Umami** starts with the user `admin` and the password `umami`. Change it right away.
+- **Vaultwarden** lets anyone sign up. Create your accounts, then set `SIGNUPS_ALLOWED=false` and redeploy.
+
+`ADMIN_PASSWORD` is in the service's environment variables. It is only read on the first start; change it later inside the app.
+
+Some apps need more settings, as environment variables of the service. Redeploy after changing them:
 
 - **WordPress** stores the address it was installed on. Add your domain first and run the installer there.
 - **n8n** starts with `N8N_SECURE_COOKIE=false`, because the preview address uses HTTP. Once it has a domain with HTTPS, set `N8N_SECURE_COOKIE=true` and `N8N_WEBHOOK_URL=https://your-domain/` in the service's environment variables and redeploy.
+- **Public address:** set `GHOST_URL`, `VAULTWARDEN_URL`, `GITEA_URL`, `DIRECTUS_URL` or `GRAFANA_URL` to the full address, for example `https://blog.example.com`. Ghost needs it before the first visit.
+- **Vaultwarden** only works over HTTPS, so give it a domain first.
+- **Gitea** clones over HTTP(S) only. Keep `GITEA_SECRET_KEY`: without it two-factor logins stop working. Set `GITEA_DISABLE_REGISTRATION=true` once your accounts exist.
+- **Metabase** needs about 2 GB of memory and takes a few minutes to start. Keep `METABASE_ENCRYPTION_KEY`: without it the saved database passwords cannot be read.
+- **listmonk** keeps its public address and SMTP server in its own **Settings** page. Links in emails point at `localhost` until you set the root URL there.
+- **Open WebUI** takes `OPENAI_API_KEY` (and `OPENAI_API_BASE_URL`) or `OLLAMA_BASE_URL`. Its image is several GB.
 - Deleting a service keeps its data volumes. A new WordPress service with the same identifier finds the old database, which still has the old passwords. Use another identifier, reuse the old passwords, or remove the old volumes first.
 
 ### Routing domains in a Compose stack

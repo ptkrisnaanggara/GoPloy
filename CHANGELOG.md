@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Twelve more Compose templates:** Umami, Metabase, Vaultwarden, NocoDB, Gitea, Directus, Ghost,
+  Nextcloud, Grafana, Open WebUI, listmonk and Stirling PDF. Passwords and keys are generated for
+  every service, and databases stay on the stack's own network.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added

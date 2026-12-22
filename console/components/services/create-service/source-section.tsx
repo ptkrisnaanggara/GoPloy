@@ -365,7 +365,7 @@ export function SourceSection({
           <FieldLabel className="mb-2 block text-xs">
             Compose Stack Template
           </FieldLabel>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-3">
             {COMPOSE_TEMPLATES.map((tmpl) => (
               <button
                 key={tmpl.id}
@@ -394,7 +394,7 @@ export function SourceSection({
               <p>{template.note}</p>
               {template.secrets.length > 0 && (
                 <p>
-                  New random passwords are filled in for{" "}
+                  New random values are filled in for{" "}
                   <span className="font-mono text-foreground">
                     {template.secrets.join(", ")}
                   </span>
