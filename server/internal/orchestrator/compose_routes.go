@@ -70,8 +70,42 @@ func parseComposePort(s string) int {
 	return n
 }
 
+// databasePorts are never what a domain without a target is meant to reach.
+var databasePorts = map[int]bool{3306: true, 5432: true, 6379: true, 27017: true}
+
+// defaultComposeTarget returns the service a domain without a target reaches: the only service of
+// the stack, or the only one that declares a port other than a database's. It is "" when ambiguous.
+func defaultComposeTarget(svcs map[string][]int) string {
+	found := ""
+	for name, ports := range svcs {
+		if len(svcs) == 1 {
+			return name
+		}
+		for _, p := range ports {
+			if databasePorts[p] {
+				continue
+			}
+			if found != "" {
+				return ""
+			}
+			found = name
+			break
+		}
+	}
+	return found
+}
+
+// defaultComposePort is the port used when a domain has none: the only port its service declares,
+// else 80.
+func defaultComposePort(ports []int) int {
+	if len(ports) == 1 {
+		return ports[0]
+	}
+	return 80
+}
+
 // ResolveDomainTarget validates the compose service a domain should route to. Compose services
-// need a target (a single-service stack defaults to it); other services must not have one.
+// need a target (see defaultComposeTarget for the default); other services must not have one.
 func ResolveDomainTarget(srv db.Service, target string) (string, error) {
 	target = strings.TrimSpace(target)
 	if strings.TrimSpace(srv.ComposeFile) == "" {
@@ -89,10 +123,10 @@ func ResolveDomainTarget(srv db.Service, target string) (string, error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	if target == "" && len(names) == 1 {
-		return names[0], nil
-	}
 	if target == "" {
+		if name := defaultComposeTarget(svcs); name != "" {
+			return name, nil
+		}
 		return "", fmt.Errorf("targetService is required for a Compose service; choose one of: %s", strings.Join(names, ", "))
 	}
 	if _, ok := svcs[target]; !ok {
@@ -127,7 +161,7 @@ func BuildComposeRoutes(srv db.Service, doms []db.ServiceDomain, extra []string)
 		}
 		port := int(d.Port)
 		if port <= 0 {
-			port = 80
+			port = defaultComposePort(svcs[d.TargetService])
 		}
 		key := fmt.Sprintf("%s:%d", d.TargetService, port)
 		i, ok := index[key]
@@ -146,7 +180,8 @@ func BuildComposeRoutes(srv db.Service, doms []db.ServiceDomain, extra []string)
 	}
 	if len(extra) > 0 {
 		if primary < 0 {
-			routes = append(routes, ComposeRoute{TargetPort: 80})
+			target := defaultComposeTarget(svcs)
+			routes = append(routes, ComposeRoute{TargetService: target, TargetPort: defaultComposePort(svcs[target])})
 			primary = 0
 		}
 		routes[primary].Domains = append(routes[primary].Domains, extra...)

@@ -96,11 +96,8 @@ export async function createService(
       ? { portMappings: toApiPortMappings(input.portMappings) }
       : {}),
     domains: input.domains,
-    envVars: Object.entries(input.environmentVars).map(([key, value]) => ({
-      key,
-      value,
-      isSecret: false,
-    })),
+    // A map under this name is the only form the create endpoint reads.
+    environmentVars: input.environmentVars,
     ...(input.volumes
       ? { volumes: normalizeServiceVolumes(input.volumes) }
       : {}),

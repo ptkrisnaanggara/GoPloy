@@ -1,6 +1,7 @@
 import Link from "next/link"
 import { GitBranch, Globe, Layers, Package, Workflow } from "lucide-react"
 
+import { CodeEditor } from "@/components/ui/code-editor"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import {
@@ -64,6 +65,7 @@ interface SourceSectionProps extends SectionProps {
   onGitlabProjectChange: (path: string) => void
   onImageChange: (image: string) => void
   onTemplateChange: (id: string) => void
+  onSourceModeChange: (mode: SourceMode) => void
 }
 
 function BranchField({
@@ -112,8 +114,12 @@ export function SourceSection({
   onGitlabProjectChange,
   onImageChange,
   onTemplateChange,
+  onSourceModeChange,
 }: SourceSectionProps) {
   const modes = sourceModesFor(form.type)
+  const template = COMPOSE_TEMPLATES.find(
+    (t) => t.id === form.selectedComposeTemplate
+  )
   const currentAccount = accounts.find(
     (a) => a.username === form.selectedAccount
   )
@@ -165,7 +171,7 @@ export function SourceSection({
                   type="button"
                   aria-label={ui.aria}
                   aria-pressed={form.sourceMode === mode}
-                  onClick={() => set({ sourceMode: mode })}
+                  onClick={() => onSourceModeChange(mode)}
                   className={cn(
                     "flex flex-1 items-center justify-center gap-1 border px-1.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors sm:flex-none sm:gap-1.5 sm:px-2.5",
                     choiceClass(form.sourceMode === mode)
@@ -367,7 +373,7 @@ export function SourceSection({
                 aria-pressed={form.selectedComposeTemplate === tmpl.id}
                 onClick={() => onTemplateChange(tmpl.id)}
                 className={cn(
-                  "border p-2.5 text-left transition-colors",
+                  "flex flex-col border p-2.5 text-left transition-colors",
                   choiceClass(form.selectedComposeTemplate === tmpl.id)
                 )}
               >
@@ -383,6 +389,42 @@ export function SourceSection({
           <FieldError id="service-template-error" className="text-xs">
             {errors.selectedComposeTemplate}
           </FieldError>
+          {template && (
+            <div className="mt-3 space-y-1 text-xs text-muted-foreground">
+              <p>{template.note}</p>
+              {template.secrets.length > 0 && (
+                <p>
+                  New random passwords are filled in for{" "}
+                  <span className="font-mono text-foreground">
+                    {template.secrets.join(", ")}
+                  </span>
+                  . Find them under Advanced, Environment Variables.
+                </p>
+              )}
+            </div>
+          )}
+          <Field className="mt-4" data-invalid={Boolean(errors.composeYaml)}>
+            <FieldLabel className="text-xs">Compose File</FieldLabel>
+            <span className="text-xs text-muted-foreground">
+              This is what gets deployed. Edit it here before the first deploy.
+            </span>
+            <CodeEditor
+              value={form.composeYaml}
+              onChange={(value) => {
+                set({ composeYaml: value })
+                clearError("composeYaml")
+              }}
+              language="yaml"
+              title="compose.yml"
+              ariaLabel="Compose file"
+              indentWithTab={false}
+              minHeight="min-h-[200px]"
+              maxHeight="max-h-[320px]"
+            />
+            <FieldError id="service-compose-yaml-error" className="text-xs">
+              {errors.composeYaml}
+            </FieldError>
+          </Field>
         </div>
       )}
     </section>

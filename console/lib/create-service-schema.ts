@@ -73,6 +73,7 @@ export const serviceSchema = z
     domainsInput: z.string().trim(),
     rootDirectory: z.string().trim(),
     selectedComposeTemplate: z.string().trim(),
+    composeYaml: z.string().optional(),
     targetNode: z.string().trim().min(1, "Select a target node."),
     cpuLimit: z
       .number()
@@ -168,11 +169,13 @@ export const serviceSchema = z
         if (branch) fail("gitBranch", branch)
         const root = rootDirectoryProblem(values.rootDirectory)
         if (root) fail("rootDirectory", root)
-      } else if (
-        values.type === SERVICE_TYPE.COMPOSE &&
-        !values.selectedComposeTemplate
-      ) {
-        fail("selectedComposeTemplate", "Select a compose template.")
+      } else if (values.type === SERVICE_TYPE.COMPOSE) {
+        if (!values.selectedComposeTemplate) {
+          fail("selectedComposeTemplate", "Select a compose template.")
+        }
+        if (!values.composeYaml?.trim()) {
+          fail("composeYaml", "The compose file is empty.")
+        }
       }
     }
 

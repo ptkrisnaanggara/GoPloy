@@ -44,13 +44,21 @@ export function resolveDomainContainer(
   )
 }
 
-/** The port a domain reaches. Port 0 follows the service's own port; Compose routes default to 80. */
+/**
+ * The port a domain reaches. Port 0 follows the service's own port. In a stack that is the only
+ * port the targeted compose service declares, else 80, like the server's BuildComposeRoutes.
+ */
 export function effectiveDomainPort(
   service: ProjectService,
-  domain: Pick<ServiceDomain, "targetPort">
+  domain: Pick<ServiceDomain, "targetPort" | "targetService">
 ): number {
   if (domain.targetPort) return domain.targetPort
-  if (service.composeContent) return 80
+  if (service.composeContent) {
+    const ports =
+      service.containers?.find((c) => c.name === domain.targetService)?.ports ??
+      []
+    return ports.length === 1 ? ports[0].port : 80
+  }
   return getMainContainer(service)?.ports[0]?.port ?? 80
 }
 

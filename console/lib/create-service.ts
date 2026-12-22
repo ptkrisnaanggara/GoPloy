@@ -69,7 +69,10 @@ export function sourceModeForType(
   type: ServiceType
 ): SourceMode {
   const allowed = sourceModesFor(type)
-  return allowed.length === 0 || allowed.includes(mode) ? mode : "github"
+  // An image has no source method. It keeps the last one, except a template,
+  // whose variables belong to its stack.
+  if (allowed.length === 0) return mode === "template" ? "github" : mode
+  return allowed.includes(mode) ? mode : "github"
 }
 
 // Fields that live inside the collapsed Advanced section.

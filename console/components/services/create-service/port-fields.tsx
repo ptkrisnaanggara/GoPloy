@@ -85,7 +85,16 @@ export function PortFields({
           value: form.containerPort,
           error: errors.containerPort,
           onChange: (v) => {
-            set({ containerPort: v })
+            set({
+              containerPort: v,
+              // PORT tells the app where to listen, so it moves along until
+              // the operator gives it a value of its own.
+              envVars: form.envVars.map((row) =>
+                row.key === "PORT" && row.value === form.containerPort
+                  ? { ...row, value: v }
+                  : row
+              ),
+            })
             clearError("containerPort")
           },
         })}

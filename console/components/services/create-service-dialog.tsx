@@ -24,10 +24,12 @@ import {
   slugify,
   sourceModeForType,
   type CreateServiceForm,
+  type SourceMode,
 } from "@/lib/create-service"
 import { serviceSchema } from "@/lib/create-service-schema"
 import { DEFAULT_GITLAB_REGISTRY, gitlabImageRepository } from "@/lib/ci-templates"
 import { rotateDeployHook, type DeployHook } from "@/services/deploy-hook.service"
+import { triggerDeploy } from "@/services/deployments.service"
 import { DeployHookSetup } from "./deploy-hook-panel"
 import { buildGitHubCloneUrl, normalizeRepositoryUrl } from "@/lib/git"
 import { blocksNewDomains } from "@/lib/ingress"
@@ -43,7 +45,12 @@ import { AdvancedSection } from "./create-service/advanced-section"
 import { DeployTypeTabs } from "./create-service/deploy-type-tabs"
 import { ServiceSection } from "./create-service/service-section"
 import { SourceSection } from "./create-service/source-section"
-import { COMPOSE_TEMPLATES } from "./create-service/templates"
+import {
+  COMPOSE_TEMPLATES,
+  DEFAULT_ENV_VARS,
+  swapEnvVars,
+  templateEnvVars,
+} from "./create-service/templates"
 
 const TYPE_COPY: Record<
   ServiceType,
@@ -64,7 +71,7 @@ const TYPE_COPY: Record<
   [SERVICE_TYPE.COMPOSE]: {
     title: "Create Docker Compose Stack",
     description:
-      "Multi-container stack orchestrating microservices, networks, and persistent volumes",
+      "One or more containers described in a compose file, running together on one node",
     target: "Compose",
   },
 }
@@ -102,11 +109,53 @@ function initialForm(
     extraPortMappings: [],
     publishToHost: false,
     replicas: 1,
-    envVars: [
-      { key: "PORT", value: "8080" },
-      { key: "NODE_ENV", value: "production" },
-    ],
+    envVars: DEFAULT_ENV_VARS,
     volumes: [],
+  }
+}
+
+// Moving in or out of a template also swaps what the template fills in: its
+// port, its generated passwords and, unless the operator typed one, the name.
+function withSourceMode(
+  form: CreateServiceForm,
+  sourceMode: SourceMode
+): CreateServiceForm {
+  if (sourceMode === form.sourceMode) return form
+  const next = { ...form, sourceMode }
+  const tmpl = COMPOSE_TEMPLATES.find(
+    (t) => t.id === form.selectedComposeTemplate
+  )
+  if (!tmpl) return next
+  if (sourceMode === "template") return withTemplate(next, tmpl.id)
+  if (form.sourceMode !== "template") return next
+  return {
+    ...next,
+    containerPort: "8080",
+    envVars: swapEnvVars(form.envVars, tmpl.secrets, DEFAULT_ENV_VARS),
+    ...(form.name === tmpl.id ? { name: "", slug: "" } : {}),
+  }
+}
+
+function withTemplate(form: CreateServiceForm, id: string): CreateServiceForm {
+  const tmpl = COMPOSE_TEMPLATES.find((t) => t.id === id)
+  if (!tmpl) return form
+  const previous = COMPOSE_TEMPLATES.find(
+    (t) => t.id === form.selectedComposeTemplate
+  )
+  const filledIn = [
+    ...DEFAULT_ENV_VARS.map((row) => row.key),
+    ...(previous?.secrets ?? []),
+  ]
+  return {
+    ...form,
+    selectedComposeTemplate: id,
+    // Edits to the YAML survive leaving the template source and coming back.
+    composeYaml: previous?.id === id ? form.composeYaml : tmpl.content,
+    containerPort: String(tmpl.port),
+    envVars: swapEnvVars(form.envVars, filledIn, templateEnvVars(tmpl)),
+    ...(!form.name || form.name === previous?.id
+      ? { name: tmpl.id, slug: tmpl.id }
+      : {}),
   }
 }
 
@@ -192,9 +241,8 @@ function CreateServiceContent({
 
   const handleTypeChange = (type: ServiceType) => {
     setForm((current) => ({
-      ...current,
+      ...withSourceMode(current, sourceModeForType(current.sourceMode, type)),
       type,
-      sourceMode: sourceModeForType(current.sourceMode, type),
       ...(type === SERVICE_TYPE.IMAGE && current.name === current.selectedRepo
         ? { name: "", slug: "" }
         : {}),
@@ -280,17 +328,10 @@ function CreateServiceContent({
   }
 
   const handleTemplateChange = (id: string) => {
+    if (id === form.selectedComposeTemplate) return
     clearError("selectedComposeTemplate")
-    const tmpl = COMPOSE_TEMPLATES.find((t) => t.id === id)
-    if (!tmpl) {
-      set({ selectedComposeTemplate: id })
-      return
-    }
-    set({
-      selectedComposeTemplate: id,
-      composeYaml: tmpl.content,
-      ...(form.name ? {} : { name: tmpl.id, slug: tmpl.id }),
-    })
+    clearError("composeYaml")
+    setForm((current) => withTemplate(current, id))
   }
 
   const selectedNode = nodes.find((n) => n.id === form.targetNode) || nodes[0]
@@ -321,6 +362,8 @@ function CreateServiceContent({
     // GitLab CI/CD pushes an image and GoPloy pulls it, so the service is an
     // image service whose tag the pipeline moves on every deploy.
     const isImageService = form.type === SERVICE_TYPE.IMAGE || fromGitlabCi
+    const fromTemplate =
+      form.type === SERVICE_TYPE.COMPOSE && form.sourceMode === "template"
     const imageRef = fromGitlabCi
       ? `${gitlabImageRepository(form.gitlabRegistry, form.gitlabProject)}:latest`
       : form.dockerImage.trim()
@@ -330,7 +373,7 @@ function CreateServiceContent({
         ? buildGitHubCloneUrl(form.selectedAccount, form.selectedRepo)
         : form.sourceMode === "public_url"
           ? normalizeRepositoryUrl(form.publicGitUrl)
-          : "embedded-compose-manifest"
+          : ""
 
     const parsedDomains = (noIngress ? "" : form.domainsInput)
       .split(",")
@@ -394,10 +437,7 @@ function CreateServiceContent({
         image: isImageService ? imageRef : "",
         // A Compose stack from git uses the repository's own compose file;
         // never substitute a sample stack the operator did not write.
-        composeFile:
-          form.type === SERVICE_TYPE.COMPOSE && form.sourceMode === "template"
-            ? form.composeYaml
-            : "",
+        composeFile: fromTemplate ? form.composeYaml : "",
         ports: [Number.parseInt(form.containerPort, 10) || 8080],
         ...(validExtraPorts.length > 0
           ? { portMappings: validExtraPorts }
@@ -421,6 +461,16 @@ function CreateServiceContent({
       return
     }
 
+    // A template is complete as it is, so it starts right away.
+    let deployError: string | null = null
+    if (fromTemplate) {
+      try {
+        await triggerDeploy(created.id)
+      } catch (err) {
+        deployError = err instanceof Error ? err.message : "Unknown error."
+      }
+    }
+
     await refresh()
 
     addAuditLog({
@@ -431,6 +481,13 @@ function CreateServiceContent({
       details: `Created service on node ${form.targetNode} with ${form.cpuLimit} vCPU, ${form.memoryLimitMb}MB RAM limit`,
       status: "success",
     })
+
+    if (deployError !== null) {
+      setSubmitError(
+        `${name} was created, but its deploy did not start: ${deployError} Close this form and press Deploy on the service.`
+      )
+      return
+    }
 
     if (fromGitlabCi) {
       // Issue the token now so the pipeline can be wired up before the dialog
@@ -506,6 +563,9 @@ function CreateServiceContent({
           onGitlabProjectChange={handleGitlabProjectChange}
           onImageChange={handleImageChange}
           onTemplateChange={handleTemplateChange}
+          onSourceModeChange={(mode) =>
+            setForm((current) => withSourceMode(current, mode))
+          }
         />
 
         <ServiceSection {...section} noIngress={noIngress} />

@@ -296,3 +296,18 @@ func TestExecutorComposeDeployAttachesRouteTargetsToGoPloyNetwork(t *testing.T) 
 		t.Fatalf("expected an attach failure, got %v", err)
 	}
 }
+
+func TestComposeBaseDirSurvivesAgentUpdate(t *testing.T) {
+	t.Setenv("GOPLOY_COMPOSE_DIR", "")
+	old := agentDataDir
+	t.Cleanup(func() { agentDataDir = old })
+
+	agentDataDir = t.TempDir()
+	if got, want := composeBaseDir(), filepath.Join(agentDataDir, "compose"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	agentDataDir = filepath.Join(agentDataDir, "missing")
+	if got, want := composeBaseDir(), filepath.Join(os.TempDir(), "goploy-compose"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
