@@ -168,8 +168,15 @@ if ! docker port goploy-traefik %[4]d/tcp >/dev/null 2>&1; then
   echo "goploy-traefik does not publish port %[4]d"
   exit 3
 fi
-rule="DOCKER-USER -p tcp --dport %[4]d ! -i %[2]s -j DROP"
-chroot /host sh -c "iptables -C $rule 2>/dev/null || iptables -I $rule" || echo "warning: could not add the firewall rule for port %[4]d"`,
+# Mesh requests may arrive only through the mesh. Traefik's own requests to other nodes leave
+# through it on the same port, so they must pass too; the rule without "! -o" dropped them.
+old="DOCKER-USER -p tcp --dport %[4]d ! -i %[2]s -j DROP"
+rule="DOCKER-USER -p tcp --dport %[4]d ! -i %[2]s ! -o %[2]s -j DROP"
+if chroot /host sh -c "iptables -C $rule 2>/dev/null || iptables -I $rule"; then
+  chroot /host sh -c "while iptables -D $old 2>/dev/null; do :; done"
+else
+  echo "warning: could not add the firewall rule for port %[4]d"
+fi`,
 		keyDir, Interface, port, HTTPPort)
 }
 
