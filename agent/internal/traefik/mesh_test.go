@@ -26,6 +26,12 @@ type meshDoc struct {
 		} `yaml:"middlewares"`
 		Services map[string]struct {
 			LoadBalancer struct {
+				Sticky *struct {
+					Cookie struct {
+						Name     string `yaml:"name"`
+						HTTPOnly bool   `yaml:"httpOnly"`
+					} `yaml:"cookie"`
+				} `yaml:"sticky"`
 				HealthCheck *struct {
 					Path    string            `yaml:"path"`
 					Headers map[string]string `yaml:"headers"`
@@ -83,6 +89,14 @@ func TestWriteDynamicConfig_MeshRoutingSpreadsTrafficAcrossNodes(t *testing.T) {
 	// Forwarded traffic is answered by this node's containers only, so it never loops.
 	if got := serverURLs(doc, "web-local"); strings.Join(got, ",") != strings.Join(want[:2], ",") {
 		t.Fatalf("local service servers = %v, want %v", got, want[:2])
+	}
+
+	// A visitor stays on the node that built the page they are looking at.
+	if s := doc.HTTP.Services["web"].LoadBalancer.Sticky; s == nil || s.Cookie.Name != "goploy_web" || !s.Cookie.HTTPOnly {
+		t.Fatalf("sticky cookie = %+v, want goploy_web, httpOnly", s)
+	}
+	if s := doc.HTTP.Services["web-local"].LoadBalancer.Sticky; s != nil {
+		t.Fatalf("the node answering forwarded traffic must not set a cookie: %+v", s)
 	}
 
 	mesh, ok := doc.HTTP.Routers["web-mesh"]
@@ -159,7 +173,7 @@ func TestWriteDynamicConfig_SingleNodeHasNoMeshRouting(t *testing.T) {
 		TargetPort:  80,
 		EnableTLS:   true,
 	})
-	if strings.Contains(raw, "mesh") || strings.Contains(raw, "web-local") {
+	if strings.Contains(raw, "mesh") || strings.Contains(raw, "web-local") || strings.Contains(raw, "sticky") {
 		t.Fatalf("a single-node service must not get mesh routing:\n%s", raw)
 	}
 }
