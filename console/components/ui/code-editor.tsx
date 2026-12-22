@@ -24,6 +24,9 @@ interface CodeEditorProps {
   isSaved?: boolean
   title?: string
   statusInfo?: string
+  ariaLabel?: string
+  /** Off inside forms, so Tab still reaches the next field. */
+  indentWithTab?: boolean
 }
 
 export function CodeEditor({
@@ -42,6 +45,8 @@ export function CodeEditor({
   isSaved = false,
   title,
   statusInfo,
+  ariaLabel,
+  indentWithTab = true,
 }: CodeEditorProps) {
   const [copied, setCopied] = React.useState(false)
 
@@ -69,7 +74,7 @@ export function CodeEditor({
   }, [value])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Tab") {
+    if (e.key === "Tab" && indentWithTab) {
       e.preventDefault()
       const textarea = e.currentTarget
       const start = textarea.selectionStart
@@ -212,6 +217,7 @@ export function CodeEditor({
               onChange={(e) => onChange(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder={placeholder}
+              aria-label={ariaLabel ?? title}
               readOnly={readOnly}
               spellCheck={false}
               wrap="off"
@@ -235,7 +241,7 @@ export function CodeEditor({
         </span>
         <div className="flex items-center gap-3">
           <span>{lines.length} lines</span>
-          <span>Tab to indent</span>
+          {indentWithTab && <span>Tab to indent</span>}
           {showSave && <span>Cmd/Ctrl+S to save</span>}
         </div>
       </div>

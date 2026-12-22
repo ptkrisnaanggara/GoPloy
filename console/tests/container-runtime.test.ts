@@ -43,4 +43,21 @@ describe("effectiveDomainPort", () => {
     const stack = { ...service, composeContent: "services: {}" }
     expect(effectiveDomainPort(stack, { targetPort: 0 })).toBe(80)
   })
+
+  it("follows the only port the targeted compose service declares", () => {
+    const stack = {
+      ...service,
+      composeContent: "services: {}",
+      containers: [
+        { name: "db", ports: [] },
+        { name: "web", isMain: true, ports: [{ port: 3001, protocol: "tcp" }] },
+      ],
+    } as unknown as ProjectService
+    expect(
+      effectiveDomainPort(stack, { targetPort: 0, targetService: "web" })
+    ).toBe(3001)
+    expect(
+      effectiveDomainPort(stack, { targetPort: 0, targetService: "db" })
+    ).toBe(80)
+  })
 })

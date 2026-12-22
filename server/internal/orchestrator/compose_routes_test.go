@@ -10,6 +10,28 @@ import (
 
 const testStack = "services:\n  app:\n    expose: ['3000']\n  pgbouncer:\n    ports: ['6432:6432/tcp', {target: 5432}]\n"
 
+const webAndDB = "services:\n  db:\n    ports: ['5432:5432']\n  web:\n    expose: ['3001']\n"
+
+// Without a port or a domain of its own, a stack still has to reach the port its web service declares.
+func TestBuildComposeRoutesDefaults(t *testing.T) {
+	srv := db.Service{ComposeFile: webAndDB}
+	want := []ComposeRoute{{TargetService: "web", TargetPort: 3001, Domains: []string{"stack.sslip.io"}}}
+	got, err := BuildComposeRoutes(srv, nil, []string{"stack.sslip.io"})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("preview route: got %+v (%v) want %+v", got, err, want)
+	}
+
+	got, err = BuildComposeRoutes(srv, []db.ServiceDomain{{Domain: "a.example.com", TargetService: "web"}}, nil)
+	if err != nil || len(got) != 1 || got[0].TargetPort != 3001 {
+		t.Fatalf("port 0 must follow the declared port, got %+v (%v)", got, err)
+	}
+
+	got, err = BuildComposeRoutes(db.Service{ComposeFile: testStack}, nil, []string{"stack.sslip.io"})
+	if err != nil || len(got) != 1 || got[0].TargetService != "" || got[0].TargetPort != 80 {
+		t.Fatalf("an ambiguous stack keeps the old preview route, got %+v (%v)", got, err)
+	}
+}
+
 func TestComposeServicePorts(t *testing.T) {
 	got, err := ComposeServicePorts(testStack)
 	if err != nil {
@@ -35,6 +57,8 @@ func TestResolveDomainTarget(t *testing.T) {
 		{"missing on multi-service", compose, "", "", "targetService is required"},
 		{"unknown", compose, "ghost", "", `"ghost" not found`},
 		{"single-service default", single, "", "web", ""},
+		{"only service with a port", db.Service{ComposeFile: webAndDB}, "", "web", ""},
+		{"database port is no default", db.Service{ComposeFile: "services:\n  web:\n    image: x\n  db:\n    expose: ['5432']\n"}, "", "", "targetService is required"},
 		{"non-compose no target", db.Service{}, "", "", ""},
 		{"non-compose with target", db.Service{}, "app", "", "only applies to Docker Compose"},
 	}

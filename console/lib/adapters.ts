@@ -629,7 +629,14 @@ export function adaptService(service: ApiService): ProjectService {
     containers: service.composeServices?.length
       ? service.composeServices.map((svc, index) => ({
           name: svc.name,
-          isMain: index === 0,
+          // The first service with a port is the one people open; a database
+          // that sorts before it is not.
+          isMain:
+            index ===
+            Math.max(
+              0,
+              service.composeServices!.findIndex((s) => s.ports.length > 0)
+            ),
           ports: svc.ports.map((port) => ({ port, protocol: "tcp" as const })),
         }))
       : undefined,

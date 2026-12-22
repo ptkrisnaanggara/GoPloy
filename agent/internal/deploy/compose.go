@@ -92,9 +92,17 @@ func defaultComposeRunner(ctx context.Context, dir string, args []string, onLine
 
 const goployNetwork = "goploy-network"
 
+// agentDataDir is the volume the agent keeps across updates.
+var agentDataDir = "/data"
+
+// composeBaseDir holds the compose file and .env of each stack. They have to outlive the agent
+// container: without them stop, start and remove no longer know the stack.
 func composeBaseDir() string {
 	if custom := strings.TrimSpace(os.Getenv("GOPLOY_COMPOSE_DIR")); custom != "" {
 		return custom
+	}
+	if info, err := os.Stat(agentDataDir); err == nil && info.IsDir() {
+		return filepath.Join(agentDataDir, "compose")
 	}
 	return filepath.Join(os.TempDir(), "goploy-compose")
 }

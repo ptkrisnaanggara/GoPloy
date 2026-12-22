@@ -67,13 +67,15 @@ describe("composeFile persistence and adaptation (#4)", () => {
       composeFile: VALID_COMPOSE,
       ports: [8080],
       domains: [],
-      environmentVars: {},
+      environmentVars: { DB_PASSWORD: "x" },
       publishToHost: false,
       limits: { cpuCores: 1, memoryMb: 512 },
       replicas: 1,
     })
 
     expect(captured[0].method).toBe("POST")
+    // The server drops variables sent under any other name.
+    expect(captured[0].body.environmentVars).toEqual({ DB_PASSWORD: "x" })
     expect(captured[0].body.composeFile).toBe(VALID_COMPOSE)
     expect(created.type).toBe(SERVICE_TYPE.COMPOSE)
     expect(created.composeContent).toBe(VALID_COMPOSE)

@@ -56,17 +56,17 @@ test.describe("Create Service dialog", () => {
 
     const advanced = dialog.getByRole("button", { name: /^Advanced/ })
     await expect(advanced).toHaveAttribute("aria-expanded", "false")
-    await expect(dialog.getByLabel("CPU reservation")).toHaveCount(0)
+    await expect(dialog.getByPlaceholder("KEY_NAME")).toHaveCount(0)
 
     await advanced.click()
-    await dialog.getByLabel("CPU reservation").fill("5")
+    await dialog.getByPlaceholder("KEY_NAME").nth(1).fill("PORT")
     await advanced.click()
     await expect(advanced).toHaveAttribute("aria-expanded", "false")
 
     await dialog.locator('button[type="submit"]').click()
     await expect(advanced).toHaveAttribute("aria-expanded", "true")
     await expect(
-      dialog.getByText("Reservation cannot exceed the CPU limit.")
+      dialog.getByText("Duplicate environment variable key.")
     ).toBeVisible()
   })
 
@@ -84,5 +84,38 @@ test.describe("Create Service dialog", () => {
     const body = (await create).postDataJSON() as Record<string, unknown>
     expect(body.image).toBe("nginx:alpine")
     expect(body.name).toBe("nginx")
+  })
+
+  test("a template shows its file and deploys it with random passwords", async ({
+    page,
+  }) => {
+    const dialog = page.getByRole("dialog")
+    await dialog.getByRole("tab", { name: "Compose" }).click()
+    await dialog
+      .getByRole("button", { name: "Deploy from Stack Template" })
+      .click()
+    const file = dialog.getByRole("textbox", { name: "Compose file" })
+    await expect(file).toHaveValue(/louislam\/uptime-kuma/)
+
+    await dialog.getByRole("button", { name: /^WordPress/ }).click()
+    await expect(file).toHaveValue(/wordpress:/)
+    await expect(dialog.getByPlaceholder("e.g. auth-gateway")).toHaveValue(
+      "wordpress"
+    )
+    await file.fill((await file.inputValue()) + "# edited\n")
+
+    const create = page.waitForRequest(
+      (req) => req.url().includes("/api/v1/services") && req.method() === "POST"
+    )
+    const deploy = page.waitForRequest(/\/api\/v1\/services\/[^/]+\/deploy$/)
+    await dialog.locator('button[type="submit"]').click()
+    await deploy
+    const body = (await create).postDataJSON() as Record<string, unknown>
+    const env = body.environmentVars as Record<string, string>
+    expect(body.repository).toBe("")
+    expect(body.composeFile).toContain("# edited")
+    expect(Object.keys(env).sort()).toEqual(["DB_PASSWORD", "DB_ROOT_PASSWORD"])
+    expect(env.DB_PASSWORD).toMatch(/^[0-9a-f]{48}$/)
+    expect(env.DB_ROOT_PASSWORD).not.toBe(env.DB_PASSWORD)
   })
 })

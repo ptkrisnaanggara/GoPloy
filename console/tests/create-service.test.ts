@@ -25,7 +25,8 @@ const valid = {
   dockerImage: "",
   domainsInput: "",
   rootDirectory: "/",
-  selectedComposeTemplate: "web-redis",
+  selectedComposeTemplate: "wordpress",
+  composeYaml: "services: {}",
   targetNode: "node-1",
   cpuLimit: 1,
   cpuReservation: 0.25,
@@ -87,6 +88,13 @@ describe("create service validation", () => {
     ).toEqual([])
   })
 
+  it("a compose template with an empty file is rejected", () => {
+    const template = { type: SERVICE_TYPE.COMPOSE, sourceMode: "template" }
+    expect(problems({ ...template, composeYaml: " \n" })).toEqual([
+      "composeYaml",
+    ])
+  })
+
   it("a reservation above its limit is rejected", () => {
     expect(problems({ cpuReservation: 2, memoryReservationMb: 4096 })).toEqual([
       "cpuReservation",
@@ -126,6 +134,10 @@ describe("create service helpers", () => {
       "github"
     )
     expect(sourceModeForType("template", SERVICE_TYPE.COMPOSE)).toBe("template")
+    expect(sourceModeForType("template", SERVICE_TYPE.IMAGE)).toBe("github")
+    expect(sourceModeForType("public_url", SERVICE_TYPE.IMAGE)).toBe(
+      "public_url"
+    )
     expect(sourceModeForType("public_url", SERVICE_TYPE.DOCKERFILE)).toBe(
       "public_url"
     )

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Added
+- **Compose templates that run as they are: Uptime Kuma, n8n and WordPress with MariaDB.** They
+  replace the three samples, whose images could not be pulled. A template is deployed as soon as its
+  service is created.
+- The form shows the template's compose file, and it can be edited before the first deploy.
+- The WordPress template gets new random database passwords for every service. They are in the
+  form's environment variables.
+
+### Changed
+- **A domain added to a stack without a target goes to the only service that declares a port**
+  (`expose` or `ports`), and to that port. Before, a stack with more than one service refused it. A
+  database port does not count. The preview address of a stack follows the same rule.
+- In the create form, `PORT` follows the container port until it is given its own value.
+
+### Fixed
+- **Environment variables entered while creating a service were lost.** They had to be entered again
+  in the service's settings.
+- Creating a stack from a template failed on its first deploy, because the server was told to clone a
+  repository that does not exist.
+- After an update of the agent, *Start* and *Restart* reached only one container of a stack. The
+  agent now keeps the compose files of its stacks on its data volume. This applies to a stack from
+  its next deploy on.
+
 ## [0.1.5] - 2026-12-22
 
 ### Fixed
