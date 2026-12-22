@@ -103,83 +103,144 @@ Taken from a local GoPloy instance with sample data (four nodes, three projects)
 ## How it works
 
 The master runs the console, the API and the orchestrator, with all state in one SQLite file.
-Every other server runs only the agent. The agent dials out to the master, so nodes need no
-inbound management port. Each node has its own Traefik, and nodes that run the same service
-forward requests to each other over a WireGuard mesh.
+Every server, the master included, runs a small agent and its own Traefik. Agents dial out to the
+master, so nodes need no inbound management port.
 
 ```mermaid
 flowchart LR
-    user(["Visitors"]) --> dns{{"DNS or load balancer"}}
+    s1["Console<br/>Deploy button"]
+    s2["GitHub<br/>push or tag"]
+    s3["GitLab CI/CD<br/>deploy hook"]
+    s4["Compose templates<br/>15 ready stacks"]
 
-    subgraph nodes["Your servers"]
-        direction TB
-        subgraph n1["Node A"]
-            direction LR
-            t1["Traefik<br/>:80 · :443"] --> c1["app replicas"]
-            a1["GoPloy agent"]
-        end
-        subgraph n2["Node B"]
-            direction LR
-            t2["Traefik<br/>:80 · :443"] --> c2["app replicas"]
-            a2["GoPloy agent"]
-        end
-        t1 <-. "WireGuard mesh<br/>UDP 51820" .-> t2
+    server["Master<br/>console · API · orchestrator<br/>SQLite"]
+
+    subgraph n1["Node A"]
+        a1["Agent"] --> d1["Your apps in Docker<br/>Traefik: routes, HTTPS"]
+    end
+    subgraph n2["Node B"]
+        a2["Agent"] --> d2["Your apps in Docker<br/>Traefik: routes, HTTPS"]
     end
 
-    subgraph master["Master node"]
-        direction TB
-        console["Console :3000"] --> server["Server<br/>API · orchestrator"] --> db[("SQLite")]
-    end
-
-    op(["Operator"]) -- "HTTPS" --> console
-    dns --> t1
-    dns --> t2
-    a1 -- "gRPC + mTLS<br/>dialed out" --> server
-    a2 -- "gRPC + mTLS" --> server
+    s1 --> server
+    s2 --> server
+    s3 --> server
+    s4 --> server
+    server <-- "gRPC + mTLS<br/>opened by the agent" --> a1
+    server <-- "gRPC + mTLS<br/>opened by the agent" --> a2
 
     classDef ctl fill:#e8f1ff,stroke:#0b64dd,color:#1d2a3e
     classDef box fill:#ffffff,stroke:#c3ccd9,color:#1d2a3e
     classDef ext fill:#eef2f8,stroke:#98a2b3,color:#1d2a3e
-    class console,server,db ctl
-    class a1,t1,c1,a2,t2,c2 box
-    class user,op,dns ext
-    style nodes fill:#f6f8fc,stroke:#d9e0ea
-    style master fill:#f6f8fc,stroke:#0b64dd
-    style n1 fill:#ffffff,stroke:#c3ccd9
-    style n2 fill:#ffffff,stroke:#c3ccd9
+    class server ctl
+    class a1,d1,a2,d2 box
+    class s1,s2,s3,s4 ext
+    style n1 fill:#f6f8fc,stroke:#c3ccd9,color:#1d2a3e
+    style n2 fill:#f6f8fc,stroke:#c3ccd9,color:#1d2a3e
 ```
 
-A deploy, step by step:
+### How a request reaches your app
+
+Point a domain straight at the nodes that run the service, or turn on the
+[gateway](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/guides/gateway.mdx) and point
+every domain at the master. Either way, nodes that run the same service share its traffic over an
+encrypted WireGuard mesh.
+
+```mermaid
+flowchart LR
+    user(["Visitor"])
+    user -- "gateway on:<br/>every domain" --> gw["Traefik on the master<br/>certificates"]
+    user -- "gateway off:<br/>domain of the service" --> t1
+
+    subgraph n1["Node A"]
+        direction LR
+        t1["Traefik"] --> c1["app replicas"]
+    end
+    subgraph n2["Node B"]
+        direction LR
+        t2["Traefik"] --> c2["app replicas"]
+    end
+
+    gw -. "mesh" .-> t1
+    gw -. "mesh" .-> t2
+    t1 <-. "WireGuard mesh<br/>UDP 51820" .-> t2
+
+    classDef ctl fill:#e8f1ff,stroke:#0b64dd,color:#1d2a3e
+    classDef box fill:#ffffff,stroke:#c3ccd9,color:#1d2a3e
+    classDef ext fill:#eef2f8,stroke:#98a2b3,color:#1d2a3e
+    class gw ctl
+    class t1,c1,t2,c2 box
+    class user ext
+    style n1 fill:#f6f8fc,stroke:#c3ccd9,color:#1d2a3e
+    style n2 fill:#f6f8fc,stroke:#c3ccd9,color:#1d2a3e
+```
+
+- **Visitors stay on one node.** A cookie keeps each visitor on the node that answered first, and
+  moves them to a healthy one if that node goes down.
+- **Failures are routed around.** A request that cannot reach a container goes to another node.
+  With a health check path set, Traefik drops a failing replica within about 5 seconds.
+- **Databases, Compose stacks and services with volumes** stay on one node, because their data does.
+
+### What happens in a deploy
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Op as Operator
+    participant S as Console, Git or CI
     participant M as Master
     participant A as Agent (each node)
     participant D as Docker
-    participant T as Traefik
+    participant T as Traefik (same node)
 
-    Op->>M: Deploy (button, git push or tag)
-    M->>A: Deploy command over the agent's gRPC stream
+    S->>M: Deploy
+    M->>A: Deploy command over the open gRPC stream
     A->>D: Clone and build, or pull the image
     A->>D: Start the new containers next to the old ones
-    A->>A: Health check the new replicas
-    alt every node healthy
-        A->>T: Switch routes to the new release
-        A->>M: Live
-        M->>A: Mesh peers and routes for the other nodes
-        A->>D: Stop the old containers
-    else a node fails
-        A->>M: Failed
-        M->>A: Roll back on every node
+    A->>D: Health check every new replica
+    alt healthy
+        A->>T: Switch the domains to the new containers
+        A->>M: This node is live
+    else unhealthy
+        A->>D: Remove the new containers
+        A->>M: This node failed, the old release keeps serving
+    end
+    Note over M: Waits until every node has answered
+    alt every node is live
+        M->>A: Routes to the other nodes
+        Note over M: Release is live
+    else a node failed
+        M->>A: Roll back to the last good release on every node
     end
 ```
 
+An offline node is skipped and keeps its release. Recent releases stay on the node, so a rollback
+does not have to build again. A Compose stack is started with `docker compose up` on its node
+instead, without the health-checked switch.
+
+### How GoPloy updates itself
+
+**Update Platform**, or **Automatic updates** once a day in an hour you pick, updates the whole
+cluster in order. Your apps keep running, and an automatic update waits for running deployments.
+
+```mermaid
+flowchart LR
+    u1["Check every node<br/>nothing touched yet"] --> u2["Snapshot<br/>of the master"] --> u3["Workers<br/>one at a time"] --> u4["Master last"] --> u5["Done"]
+    u3 -. "does not come back" .-> r["Restore that node<br/>and stop"]
+    u4 -. "does not come back" .-> r
+
+    classDef ctl fill:#e8f1ff,stroke:#0b64dd,color:#1d2a3e
+    classDef box fill:#ffffff,stroke:#c3ccd9,color:#1d2a3e
+    classDef bad fill:#fdecea,stroke:#c4443a,color:#1d2a3e
+    class u1,u2,u5 ctl
+    class u3,u4 box
+    class r bad
+```
+
 The [architecture guide](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/architecture.mdx) covers
-the master, routing and agent security in detail, and
+the master, routing and agent security in detail,
 [Running a service on several nodes](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/guides/multi-node.mdx)
-covers the mesh.
+covers the mesh, and
+[Upgrading](https://github.com/ptkrisnaanggara/goploy/blob/main/docs/guides/upgrading.mdx) covers updates.
 
 ## How to use
 
