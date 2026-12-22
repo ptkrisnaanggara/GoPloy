@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"strings"
 
 	goployv1 "github.com/ptkrisnaanggara/goploy/proto/gen/go/goploy/v1"
@@ -233,11 +234,46 @@ func (o *Orchestrator) ResyncMeshRoutes(ctx context.Context, nodeID string) {
 	rows.Close()
 	for _, id := range ids {
 		srv, err := o.queries.GetServiceByID(ctx, id)
-		if err != nil || !o.nodeHasRelease(ctx, srv, nodeID) {
+		// A stopped service keeps no route, so its domains show the placeholder.
+		if err != nil || srv.Status == "stopped" || !o.nodeHasRelease(ctx, srv, nodeID) {
 			continue
 		}
 		if err := o.SyncServiceRoutes(ctx, id); err != nil {
 			log.Printf("[mesh] resync routes of service %s after node %s changed: %v", id, nodeID, err)
+		}
+	}
+}
+
+// ResyncRoutesOnConnect sends the routes of the services a node shares with other nodes again when
+// its agent connects. An agent that was updated then writes them the way its new version does, and
+// a node that missed a change while it was away catches up.
+func (o *Orchestrator) ResyncRoutesOnConnect(ctx context.Context, nodeID string) {
+	services, err := o.queries.ListAllServices(ctx)
+	if err != nil {
+		log.Printf("[mesh] list services: %v", err)
+		return
+	}
+	for _, srv := range services {
+		if srv.Status == "stopped" || !gatewayRoutable(srv) {
+			continue
+		}
+		nodes := o.ServiceNodeIDs(ctx, srv)
+		gw, viaGateway := o.gatewayFor(ctx, srv)
+		if len(nodes) < 2 && !viaGateway {
+			continue
+		}
+		if !(slices.Contains(nodes, nodeID) && o.nodeHasRelease(ctx, srv, nodeID)) &&
+			!(viaGateway && nodeID == gw && o.HasLiveDeployment(ctx, srv.ID)) {
+			continue
+		}
+		// A running deploy writes the routes itself once its containers are healthy.
+		var one int
+		if o.db.QueryRowContext(ctx,
+			`SELECT 1 FROM deployments WHERE service_id = ? AND status IN ('building', 'deploying') LIMIT 1`, srv.ID).Scan(&one) == nil {
+			continue
+		}
+		if err := o.SyncServiceRoutes(ctx, srv.ID); err != nil {
+			log.Printf("[mesh] resync routes of service %s after node %s connected: %v", srv.ID, nodeID, err)
 		}
 	}
 }

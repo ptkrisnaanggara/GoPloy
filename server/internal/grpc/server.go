@@ -105,6 +105,8 @@ func (h *AgentHandler) StreamTasks(stream goployv1.AgentService_StreamTasksServe
 		// A node that reconnects, or comes back after a restart, gets its placeholder routes
 		// brought up to date.
 		h.orchestrator.RequestPlaceholderSync(nodeID)
+		// It waits for the agent's answers, which this stream delivers below.
+		go h.orchestrator.ResyncRoutesOnConnect(context.WithoutCancel(stream.Context()), nodeID)
 	}
 
 	ctx := stream.Context()
