@@ -97,6 +97,18 @@ test.describe("Create Service dialog", () => {
     const file = dialog.getByRole("textbox", { name: "Compose file" })
     await expect(file).toHaveValue(/louislam\/uptime-kuma/)
 
+    await dialog.getByRole("button", { name: "Finance", exact: true }).click()
+    await expect(
+      dialog.getByRole("button", { name: /^Firefly III/ })
+    ).toBeVisible()
+    await expect(dialog.getByRole("button", { name: /^WordPress/ })).toBeHidden()
+    await dialog.getByRole("button", { name: "All", exact: true }).click()
+
+    const search = dialog.getByRole("searchbox", { name: "Search templates" })
+    await search.fill("blog own database")
+    await search.press("Enter")
+    await expect(dialog.getByText(/^1 of \d+ templates$/)).toBeVisible()
+
     await dialog.getByRole("button", { name: /^WordPress/ }).click()
     await expect(file).toHaveValue(/wordpress:/)
     await expect(dialog.getByPlaceholder("e.g. auth-gateway")).toHaveValue(

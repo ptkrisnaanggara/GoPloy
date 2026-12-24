@@ -111,7 +111,7 @@ flowchart LR
     s1["Console<br/>Deploy button"]
     s2["GitHub<br/>push or tag"]
     s3["GitLab CI/CD<br/>deploy hook"]
-    s4["Compose templates<br/>15 ready stacks"]
+    s4["Compose templates<br/>90+ ready stacks"]
 
     server["Master<br/>console · API · orchestrator<br/>SQLite"]
 

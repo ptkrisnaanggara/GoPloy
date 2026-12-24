@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **77 more Compose templates, which makes 92.** Among them are Immich, Jellyfin, Paperless-ngx,
+  BookStack, Docmost, Odoo, Twenty, Chatwoot, Mattermost, PLANKA, Plausible, Matomo, Activepieces,
+  Evolution API, Flowise, Keycloak, authentik, Penpot, Joomla, Drupal, pgAdmin and phpMyAdmin.
+  Dokploy's template catalogue was the reference for which apps to offer.
+- Search and categories in the template list of the create form.
+- Templates can ask for a key of an exact length, for the apps that refuse any other.
+
+### Changed
+- The template table in the deployments guide is grouped by category.
+
 ## [0.1.7] - 2026-12-22
 
 ### Added

@@ -31,34 +31,185 @@ When a Git deployment is triggered:
 3. The new container is named after the service and short commit hash (`goploy-app-<service>-<commit>`), so releases sit side by side until the health check passes.
 
 ### Compose templates
-**New Service → Compose → Template** has stacks that run as they are:
+**New Service → Compose → Template** has 92 stacks that run as they are. Search them by name or purpose, or pick a category. The databases an app needs are part of its stack.
 
-| Template | Images | Port |
-| --- | --- | --- |
-| Uptime Kuma | `louislam/uptime-kuma:2` | 3001 |
-| n8n | `n8nio/n8n:2` | 5678 |
-| WordPress + MariaDB | `wordpress:7`, `mariadb:11.8` | 80 |
-| Umami | `ghcr.io/umami-software/umami:3`, `postgres:17-alpine` | 3000 |
-| Metabase | `metabase/metabase:v0.66.x`, `postgres:17-alpine` | 3000 |
-| Vaultwarden | `vaultwarden/server:1.38.0` | 80 |
-| NocoDB | `nocodb/nocodb:2026.12.0`, `postgres:17-alpine` | 8080 |
-| Gitea | `gitea/gitea:28`, `postgres:17-alpine` | 3000 |
-| Directus | `directus/directus:12`, `postgres:17-alpine` | 8055 |
-| Ghost + MySQL | `ghost:6`, `mysql:8.4` | 2368 |
-| Nextcloud + MariaDB | `nextcloud:35-apache`, `mariadb:11.8` | 80 |
-| Grafana | `grafana/grafana:13.4` | 3000 |
-| Open WebUI | `ghcr.io/open-webui/open-webui:0.14` | 8080 |
-| listmonk | `listmonk/listmonk:v6.2.0`, `postgres:17-alpine` | 9000 |
-| Stirling PDF | `stirlingtools/stirling-pdf:3.6.2` | 8080 |
+**Websites**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Directus | Headless CMS and API for your data | `directus/directus:12` | 8055 |
+| Drupal | Content management system for larger websites | `drupal:11-apache` | 80 |
+| Ghost + MySQL | Blog and newsletter | `ghost:6` | 2368 |
+| Joomla | Content management system for websites | `joomla:6-apache` | 80 |
+| WordPress + MariaDB | Website or blog with its own database | `wordpress:7` | 80 |
+| YOURLS | Your own URL shortener | `yourls:1.10-apache` | 8080 |
+
+**Analytics**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Matomo | Full-featured website analytics | `matomo:5-apache` | 80 |
+| Metabase | Dashboards and questions on top of your databases | `metabase/metabase:v0.66.x` | 3000 |
+| Plausible | Simple website analytics without cookies | `ghcr.io/plausible/community-edition:v3.2.2` | 8000 |
+| Umami | Privacy-friendly website analytics | `ghcr.io/umami-software/umami:3` | 3000 |
+
+**Automation**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Activepieces | Automation between apps, an alternative to Zapier | `activepieces/activepieces:0.95.0` | 80 |
+| Evolution API | WhatsApp API for bots and integrations | `evoapicloud/evolution-api:v2.3.8` | 8080 |
+| n8n | Workflow automation that connects apps and APIs | `n8nio/n8n:2` | 5678 |
+
+**AI**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| AnythingLLM | Chat with your documents using any AI model | `mintplexlabs/anythingllm:1.21` | 3001 |
+| Flowise + PostgreSQL | Build AI agents and chatbots by drag and drop | `flowiseai/flowise:3.1.4` | 3000 |
+| Open WebUI | Chat interface for OpenAI-compatible APIs and Ollama | `ghcr.io/open-webui/open-webui:0.14` | 8080 |
+| Qdrant | Vector database for search and RAG | `qdrant/qdrant:v1.21` | 6333 |
+
+**Notes & docs**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| BookStack | Documentation in books, chapters and pages | `lscr.io/linuxserver/bookstack:26.12.1` | 80 |
+| Docmost | Team wiki with real-time editing, like Notion | `docmost/docmost:0.98` | 3000 |
+| FreshRSS | RSS reader for the web and mobile apps | `freshrss/freshrss:1.31.0` | 80 |
+| Karakeep | Save links, notes and images, with full-text search | `ghcr.io/karakeep-app/karakeep:0.36.0` | 3000 |
+| linkding | Fast and simple bookmark manager | `sissbruecker/linkding:1.47.0` | 9090 |
+| Linkwarden | Save, organize and archive web pages | `ghcr.io/linkwarden/linkwarden:v2.18.0` | 3000 |
+| Memos | Quick notes in a private timeline | `neosmemo/memos:26.11` | 5230 |
+| Miniflux | Minimal RSS reader | `miniflux/miniflux:2.3.6` | 8080 |
+| Paperless-ngx | Scan, search and archive paper documents | `ghcr.io/paperless-ngx/paperless-ngx:3.6` | 8000 |
+| Trilium | Notes in a tree, for a personal knowledge base | `triliumnext/trilium:v0.108.1` | 8080 |
+| wallabag | Save articles to read later | `wallabag/wallabag:2.6.19` | 80 |
+| Wiki.js | Wiki with Markdown and visual editors | `ghcr.io/requarks/wiki:2` | 3000 |
+
+**Projects & chat**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Kanboard | Simple Kanban boards | `kanboard/kanboard:v1.2.60` | 80 |
+| Leantime | Project management for people who are not project managers | `leantime/leantime:3.18.0` | 8080 |
+| Mattermost | Team chat, an alternative to Slack | `mattermost/mattermost-team-edition:12.2` | 8065 |
+| PLANKA | Kanban boards with real-time updates, like Trello | `ghcr.io/plankanban/planka:2.3.1` | 1337 |
+| Vikunja | To-do lists, boards and plans for a team | `vikunja/vikunja:2.9` | 3456 |
+
+**Business**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Baserow | Online database, an alternative to Airtable | `baserow/baserow:3.0.2` | 80 |
+| Chatwoot | Live chat, WhatsApp and email support in one inbox | `chatwoot/chatwoot:v4.21.0` | 3000 |
+| DocuSeal | Fill in and sign documents online | `docuseal/docuseal:3.4.4` | 3000 |
+| Dolibarr | ERP and CRM for small companies | `dolibarr/dolibarr:24` | 80 |
+| EspoCRM | Customers, sales and support in one CRM | `espocrm/espocrm:10` | 80 |
+| Kimai | Time tracking with invoices and reports | `kimai/kimai2:apache` | 8001 |
+| listmonk | Newsletters and mailing lists | `listmonk/listmonk:v6.2.0` | 9000 |
+| NocoBase | Build internal tools without code | `nocobase/nocobase:2.2.64` | 80 |
+| NocoDB | Spreadsheet interface on a real database | `nocodb/nocodb:2026.12.0` | 8080 |
+| Odoo | ERP: sales, stock, invoices, accounting and more | `odoo:19` | 8069 |
+| Snipe-IT | Track laptops, licenses and other company assets | `snipe/snipe-it:v8.8.7` | 80 |
+| Twenty | Modern CRM, an alternative to Salesforce | `twentycrm/twenty:v2.75` | 3000 |
+
+**Finance**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Actual Budget | Envelope budgeting for personal finances | `actualbudget/actual-server:26.12.0` | 5006 |
+| Firefly III | Personal finances with budgets and reports | `fireflyiii/core:version-6` | 8080 |
+| Wallos | Keep track of subscriptions and their cost | `bellamy/wallos:6.2.0` | 80 |
+
+**Files & media**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Audiobookshelf | Server for audiobooks and podcasts | `ghcr.io/advplyr/audiobookshelf:3.0.1` | 80 |
+| File Browser | Manage and share files in the browser | `filebrowser/filebrowser:v2.63.23` | 80 |
+| Immich | Back up and browse photos and videos, like Google Photos | `ghcr.io/immich-app/immich-server:v3` | 2283 |
+| Jellyfin | Stream your films, series and music | `jellyfin/jellyfin:12` | 8096 |
+| Navidrome | Stream your own music collection | `deluan/navidrome:0.66.0` | 4533 |
+| Nextcloud + MariaDB | File storage and sharing for your team | `nextcloud:35-apache` | 80 |
+
+**Home**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Grocy | Groceries, chores and stock of your household | `lscr.io/linuxserver/grocy:4.8.0` | 80 |
+| Homebox | Inventory of the things you own | `ghcr.io/sysadminsmedia/homebox:0.27` | 7745 |
+| Mealie | Recipes, meal plans and shopping lists | `ghcr.io/mealie-recipes/mealie:v3.33.0` | 9000 |
+
+**Tools**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| ConvertX | Convert files between hundreds of formats | `ghcr.io/c4illin/convertx:v0.20.0` | 3000 |
+| CyberChef | Encode, decrypt, compress and analyze data | `ghcr.io/gchq/cyberchef:11.7` | 8080 |
+| draw.io | Flowcharts, network and UML diagrams | `jgraph/drawio:33.0.9` | 8080 |
+| Excalidraw | Whiteboard for hand-drawn style diagrams | `excalidraw/excalidraw:latest` | 80 |
+| Homarr | Start page with links and widgets for your apps | `ghcr.io/homarr-labs/homarr:v2.17` | 7575 |
+| IT Tools | Everyday tools for developers, in the browser | `corentinth/it-tools:2024.10.22-7ca5933` | 80 |
+| PairDrop | Send files between devices in the browser | `ghcr.io/schlagmichdoch/pairdrop:v1.11.2` | 3000 |
+| PrivateBin | Encrypted text snippets that delete themselves | `privatebin/nginx-fpm-alpine:2.1.1` | 8080 |
+| SearXNG | Private search across many search engines | `searxng/searxng:latest` | 8080 |
+| Stirling PDF | Merge, split, convert and sign PDF files | `stirlingtools/stirling-pdf:3.6.2` | 8080 |
+
+**Monitoring**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Uptime Kuma | Monitors websites and servers, and alerts you when one is down | `louislam/uptime-kuma:2` | 3001 |
+| Beszel | Lightweight monitoring for many servers | `henrygd/beszel:0.21` | 8090 |
+| changedetection.io | Tells you when a web page changes | `ghcr.io/dgtlmoon/changedetection.io:0.71.5` | 5000 |
+| Gotify | Send push messages from your scripts and servers | `gotify/server:3.2` | 80 |
+| Grafana | Dashboards for metrics and logs | `grafana/grafana:13.4` | 3000 |
+| Healthchecks | Alerts you when a cron job does not run | `healthchecks/healthchecks:v5.1` | 8000 |
+| ntfy | Push notifications to your phone over HTTP | `binwiederhier/ntfy:v2.39` | 80 |
+
+**Security**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| authentik | Single sign-on with OAuth, SAML and LDAP | `ghcr.io/goauthentik/server:2026.11` | 9000 |
+| Keycloak | Single sign-on and user accounts for your apps | `quay.io/keycloak/keycloak:26.8` | 8080 |
+| Vaultwarden | Password manager for the Bitwarden apps | `vaultwarden/server:1.38.0` | 80 |
+
+**Development**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| code-server | VS Code in the browser | `codercom/code-server:4.151.0` | 8080 |
+| Gitea | Lightweight Git server with issues and pull requests | `gitea/gitea:28` | 3000 |
+| GlitchTip | Error tracking that works with the Sentry SDKs | `glitchtip/glitchtip:7.0` | 8000 |
+| Jenkins | Automation server for builds and deployments | `jenkins/jenkins:lts` | 8080 |
+| Meilisearch | Fast search engine for your apps | `getmeili/meilisearch:v1.60` | 7700 |
+| Opengist | Share code snippets, stored in Git | `ghcr.io/thomiceli/opengist:1.16` | 6157 |
+| Penpot | Design and prototype interfaces, like Figma | `penpotapp/frontend:2.20` | 8080 |
+| Unleash | Feature flags for your apps | `unleashorg/unleash-server:8.4` | 4242 |
+| Verdaccio | Private npm registry | `verdaccio/verdaccio:7.2` | 4873 |
+
+**Databases**
+
+| Template | What it is | Main image | Port |
+| --- | --- | --- | --- |
+| Adminer | Browse any SQL database from one small page | `adminer:6` | 8080 |
+| CloudBeaver | Web client for SQL databases, from the makers of DBeaver | `dbeaver/cloudbeaver:26.3` | 8978 |
+| DbGate | Client for SQL databases, MongoDB and Redis | `dbgate/dbgate:7.4.0` | 3000 |
+| pgAdmin | Manage PostgreSQL databases | `dpage/pgadmin4:9.20` | 80 |
+| phpMyAdmin | Manage MySQL and MariaDB databases | `phpmyadmin:5.2` | 80 |
 
 The form shows the compose file, which you can edit first. GoPloy fills in new random passwords and keys as environment variables, and the stack is deployed as soon as it is created.
 
-How you get the first account depends on the app:
+How you get the first account depends on the app, and the form says so when you pick a template. There are four kinds:
 
-- **The first visitor creates the admin account:** Uptime Kuma, n8n, WordPress, Metabase, NocoDB, Gitea, Ghost (at `/ghost`) and Open WebUI. Open the site right after the deploy.
-- **Sign in as `admin` with the generated `ADMIN_PASSWORD`:** Nextcloud, Grafana, listmonk (at `/admin`) and Stirling PDF. Directus uses the email `admin@example.com`, or your own `ADMIN_EMAIL` if you set it before the first deploy.
-- **Umami** starts with the user `admin` and the password `umami`. Change it right away.
-- **Vaultwarden** lets anyone sign up. Create your accounts, then set `SIGNUPS_ALLOWED=false` and redeploy.
+- **The first visitor creates the admin account,** for example in Uptime Kuma, n8n, WordPress, Jellyfin or Odoo. Open the site right after the deploy.
+- **Sign in with the generated `ADMIN_PASSWORD`,** for example in Nextcloud, Grafana, Paperless-ngx or Keycloak. The user is mostly `admin`.
+- **A fixed first password.** BookStack, Grocy, Kanboard, Mealie, NocoBase, Umami and Wallabag start with one that anybody can look up. Change it right away.
+- **No sign-in at all.** IT Tools, CyberChef, draw.io, Excalidraw, PairDrop, PrivateBin, SearXNG are open to anyone with the address. Adminer and phpMyAdmin show a login form, but it takes the accounts of the database behind them.
+
+If anyone can sign up, the template has a variable that turns it off, such as `SIGNUPS_ALLOWED=false` for Vaultwarden. Set it once your accounts exist, and redeploy.
 
 `ADMIN_PASSWORD` is in the service's environment variables. It is only read on the first start; change it later inside the app.
 
@@ -66,12 +217,13 @@ Some apps need more settings, as environment variables of the service. Redeploy 
 
 - **WordPress** stores the address it was installed on. Add your domain first and run the installer there.
 - **n8n** starts with `N8N_SECURE_COOKIE=false`, because the preview address uses HTTP. Once it has a domain with HTTPS, set `N8N_SECURE_COOKIE=true` and `N8N_WEBHOOK_URL=https://your-domain/` in the service's environment variables and redeploy.
-- **Public address:** set `GHOST_URL`, `VAULTWARDEN_URL`, `GITEA_URL`, `DIRECTUS_URL` or `GRAFANA_URL` to the full address, for example `https://blog.example.com`. Ghost needs it before the first visit.
+- **Public address:** most apps have a variable for it, named after the app. For example, set `GHOST_URL`, `VAULTWARDEN_URL`, `GITEA_URL`, `DIRECTUS_URL` or `GRAFANA_URL` to the full address, for example `https://blog.example.com`. Ghost needs it before the first visit. Some apps, such as PLANKA, Twenty, Baserow and Penpot, do not let you sign in until it is right.
 - **Vaultwarden** only works over HTTPS, so give it a domain first.
 - **Gitea** clones over HTTP(S) only. Keep `GITEA_SECRET_KEY`: without it two-factor logins stop working. Set `GITEA_DISABLE_REGISTRATION=true` once your accounts exist.
 - **Metabase** needs about 2 GB of memory and takes a few minutes to start. Keep `METABASE_ENCRYPTION_KEY`: without it the saved database passwords cannot be read.
 - **listmonk** keeps its public address and SMTP server in its own **Settings** page. Links in emails point at `localhost` until you set the root URL there.
 - **Open WebUI** takes `OPENAI_API_KEY` (and `OPENAI_API_BASE_URL`) or `OLLAMA_BASE_URL`. Its image is several GB.
+- **Memory:** Baserow, Plausible, authentik, Chatwoot, Twenty, Penpot and Metabase need about 2 GB, and Immich about 4 GB. The first start of these can take several minutes.
 - Deleting a service keeps its data volumes. A new WordPress service with the same identifier finds the old database, which still has the old passwords. Use another identifier, reuse the old passwords, or remove the old volumes first.
 
 ### Routing domains in a Compose stack
